@@ -2613,7 +2613,47 @@ with tab7:
         st.info("Todavía no hay facturas guardadas específicamente para el Fill Rate.")
 
     st.markdown("#### 2. Órdenes de compra")
-    st.caption("La casilla Excluir se aplica a líneas nuevas. Para sacar del cálculo una OC guardada, usa el selector debajo de la carga.")
+    included_orders = orders_df
+    excluded_orders = set()
+    if commercial_company == "ZICO" or not orders_df.empty:
+        saved_keys = orders_df.get("Orden", pd.Series(dtype=str)).map(canonical_order)
+        order_labels = dict(zip(saved_keys, orders_df.get("Cliente", [])))
+        if commercial_company == "ZICO":
+            for order in ("4618910177", "5401522134"):
+                order_labels.setdefault(order, "El Rosado")
+        excluded_orders = active.get("fill_rate_excluded_orders")
+        if excluded_orders is None:
+            excluded_orders = [
+                order for order in ("4618910177", "5401522134")
+                if commercial_company == "ZICO" and order_labels.get(order) == "El Rosado"
+            ]
+        excluded_orders = set(excluded_orders).intersection(order_labels)
+        exclusion_key = f"excluded_fill_orders_auto_{fill_widget_scope}"
+        rosado_orders = {
+            order for order in ("4618910177", "5401522134")
+            if commercial_company == "ZICO" and order_labels.get(order) == "El Rosado"
+        }
+        if rosado_orders and st.button("Excluir las dos OC de El Rosado", disabled=rosado_orders <= excluded_orders):
+            st.session_state[exclusion_key] = sorted(excluded_orders | rosado_orders)
+        selected_exclusions = st.multiselect(
+            "Excluir OC guardadas del Fill Rate",
+            options=sorted(order_labels),
+            default=None if exclusion_key in st.session_state else sorted(excluded_orders),
+            format_func=lambda order: f"{order} · {order_labels[order]}",
+            key=exclusion_key,
+        )
+        if set(selected_exclusions) != excluded_orders:
+            active["fill_rate_excluded_orders"] = selected_exclusions
+            st.session_state.storage_command = {
+                "action": "save", "revision": uuid.uuid4().hex, "payload": pack_bundle(active),
+            }
+            st.rerun()
+        if not orders_df.empty:
+            included_orders = orders_df.loc[~saved_keys.isin(excluded_orders)]
+        if excluded_orders:
+            st.caption(f"{len(excluded_orders)} OC excluidas del cálculo. Puedes volver a incluirlas desde el selector.")
+    st.caption("Para omitir una línea nueva al guardar, marca Excluir al importar. El selector de arriba controla las OC guardadas.")
+    fill_review_key += "_" + "_".join(sorted(excluded_orders))
     historical_order_files = st.file_uploader(
         "Agregar órdenes de compra (.pdf)", type="pdf", accept_multiple_files=True, key=f"fill_rate_order_pdfs_{fill_widget_scope}"
     )
@@ -2626,6 +2666,10 @@ with tab7:
                     st.warning(message)
             if not imported_orders.empty:
                 imported_orders["Orden"] = imported_orders["Orden"].map(canonical_order)
+                imported_orders = imported_orders.loc[~imported_orders["Orden"].isin(excluded_orders)].reset_index(drop=True)
+                if imported_orders.empty:
+                    st.info("Las OC de estos archivos están excluidas del cálculo.")
+            if not imported_orders.empty:
                 existing_ids = set(zip(orders_df.get("Cliente", []), orders_df.get("Orden", []).map(canonical_order) if not orders_df.empty else []))
                 imported_orders["Ya guardada"] = imported_orders.apply(lambda row: (row["Cliente"], row["Orden"]) in existing_ids, axis=1)
                 imported_orders["Excluir"] = False
@@ -2662,7 +2706,7 @@ with tab7:
                         "Fecha pedido": st.column_config.DateColumn(format="DD/MM/YYYY"), "Fecha inicio": st.column_config.DateColumn(format="DD/MM/YYYY"),
                         "Fecha límite": st.column_config.DateColumn(format="DD/MM/YYYY"), "Unidades pedidas": st.column_config.NumberColumn(format="%,.0f"),
                         "Código SKU": st.column_config.TextColumn(help="Código interno de 8 dígitos"),
-                        "Excluir": st.column_config.CheckboxColumn(help="Marque esta casilla si el producto todavía no está creado y no debe entrar al Fill Rate"),
+                        "Excluir": st.column_config.CheckboxColumn("Excluir al importar", help="Omite esta línea nueva al guardar el pedido"),
                     },
                 )
                 # Use the edited cells explicitly as the source of truth. This
@@ -2699,34 +2743,6 @@ with tab7:
                     st.rerun()
         except Exception as exc:
             st.error(f"No pude leer las órdenes de compra: {exc}")
-
-    included_orders = orders_df
-    if not orders_df.empty:
-        saved_keys = orders_df["Orden"].map(canonical_order)
-        order_labels = dict(zip(saved_keys, orders_df["Cliente"]))
-        excluded_orders = active.get("fill_rate_excluded_orders")
-        if excluded_orders is None:
-            excluded_orders = [
-                order for order in ("4618910177", "5401522134")
-                if commercial_company == "ZICO" and order_labels.get(order) == "El Rosado"
-            ]
-        excluded_orders = set(excluded_orders).intersection(order_labels)
-        selected_exclusions = st.multiselect(
-            "Excluir OC guardadas del Fill Rate",
-            options=sorted(order_labels),
-            default=sorted(excluded_orders),
-            format_func=lambda order: f"{order} · {order_labels[order]}",
-            key=f"excluded_fill_orders_auto_{fill_widget_scope}",
-        )
-        if set(selected_exclusions) != excluded_orders:
-            active["fill_rate_excluded_orders"] = selected_exclusions
-            st.session_state.storage_command = {
-                "action": "save", "revision": uuid.uuid4().hex, "payload": pack_bundle(active),
-            }
-            st.rerun()
-        included_orders = orders_df.loc[~saved_keys.isin(excluded_orders)]
-        if excluded_orders:
-            st.caption(f"{len(excluded_orders)} OC excluidas del cálculo. Puedes volver a incluirlas desde el selector.")
 
     if orders_df.empty:
         st.info("Cargue las órdenes de compra para comenzar la conciliación.")
