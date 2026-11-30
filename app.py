@@ -288,7 +288,7 @@ def read_pdf(file):
     # of the line. The previous expression could turn trailing labels/text into
     # part of the order key and make every Fill Rate match fail silently.
     purchase_order_re = re.compile(
-        r"\bOC\s*:\s*((?:\d[ -]*){6,20}|[A-Z0-9][A-Z0-9._/-]{4,30})",
+        r"\bOC(?:[ \t]+(?:GYE|UIO))?[ \t]*:\s*((?:\d[ -]*){6,20}|[A-Z0-9][A-Z0-9._/-]{4,30})",
         re.I,
     )
     records, invoice, date, customer, order_by_invoice = [], None, None, "", {}
@@ -823,6 +823,7 @@ def pack_bundle(bundle):
         "tables": {name: bundle.get(name, blank_bundle()[name]).to_json(orient="records", date_format="iso") for name in ["forecast", "stock", "lots", "invoices", "fill_rate_invoices", "orders", "weekly_order"]},
         "cutoff": None if pd.isna(bundle["cutoff"]) else pd.Timestamp(bundle["cutoff"]).isoformat(),
         "fill_rate_use_commercial_invoices": bundle.get("fill_rate_use_commercial_invoices", True),
+        "fill_rate_excluded_orders": bundle.get("fill_rate_excluded_orders", []),
     }
     return base64.b64encode(zlib.compress(json.dumps(data).encode("utf-8"), level=9)).decode("ascii")
 
@@ -839,6 +840,7 @@ def unpack_bundle(encoded):
         raise ValueError("Versión de copia no compatible")
     bundle = blank_bundle()
     bundle["fill_rate_use_commercial_invoices"] = data.get("fill_rate_use_commercial_invoices", True)
+    bundle["fill_rate_excluded_orders"] = data.get("fill_rate_excluded_orders", [])
     for name in ["forecast", "stock", "lots", "invoices", "fill_rate_invoices", "orders", "weekly_order"]:
         if name in data["tables"]:
             bundle[name] = pd.read_json(io.StringIO(data["tables"][name]), orient="records", dtype={"code": str}, convert_dates=False)
@@ -1665,7 +1667,7 @@ with st.sidebar:
 
     can_update = "validated_bundle" in st.session_state and not (summary or {}).get("errors")
     if st.button("Cargar y actualizar dashboard", disabled=not can_update, use_container_width=True):
-        for field in ("fill_rate_invoices", "orders", "fill_rate_use_commercial_invoices"):
+        for field in ("fill_rate_invoices", "orders", "fill_rate_use_commercial_invoices", "fill_rate_excluded_orders"):
             if field in st.session_state.active_bundle:
                 st.session_state.validated_bundle[field] = st.session_state.active_bundle[field]
         st.session_state.active_bundle = st.session_state.validated_bundle
@@ -2561,6 +2563,7 @@ with tab7:
             active["fill_rate_invoices"] = empty_fill["fill_rate_invoices"]
             active["orders"] = empty_fill["orders"]
             active["fill_rate_use_commercial_invoices"] = False
+            active["fill_rate_excluded_orders"] = []
             st.session_state.storage_command = {
                 "action": "save", "revision": uuid.uuid4().hex, "payload": pack_bundle(active),
             }
@@ -2608,6 +2611,7 @@ with tab7:
         st.info("Todavía no hay facturas guardadas específicamente para el Fill Rate.")
 
     st.markdown("#### 2. Órdenes de compra")
+    st.caption("La casilla Excluir se aplica a líneas nuevas. Para sacar del cálculo una OC guardada, usa el selector debajo de la carga.")
     historical_order_files = st.file_uploader(
         "Agregar órdenes de compra (.pdf)", type="pdf", accept_multiple_files=True, key=f"fill_rate_order_pdfs_{fill_widget_scope}"
     )
@@ -2694,16 +2698,40 @@ with tab7:
         except Exception as exc:
             st.error(f"No pude leer las órdenes de compra: {exc}")
 
+    included_orders = orders_df
+    if not orders_df.empty:
+        saved_keys = orders_df["Orden"].map(canonical_order)
+        order_labels = dict(zip(saved_keys, orders_df["Cliente"]))
+        excluded_orders = set(active.get("fill_rate_excluded_orders", []))
+        selected_exclusions = st.multiselect(
+            "Excluir OC guardadas del Fill Rate",
+            options=sorted(order_labels),
+            default=sorted(excluded_orders.intersection(order_labels)),
+            format_func=lambda order: f"{order} · {order_labels[order]}",
+            key=f"excluded_fill_orders_{fill_widget_scope}",
+        )
+        if st.button("Aplicar exclusiones", key=f"apply_exclusions_{fill_widget_scope}"):
+            active["fill_rate_excluded_orders"] = selected_exclusions
+            st.session_state.storage_command = {
+                "action": "save", "revision": uuid.uuid4().hex, "payload": pack_bundle(active),
+            }
+            st.rerun()
+        included_orders = orders_df.loc[~saved_keys.isin(excluded_orders)]
+        if excluded_orders.intersection(order_labels):
+            st.caption(f"{len(excluded_orders.intersection(order_labels))} OC excluidas del cálculo. Puedes volver a incluirlas desde el selector.")
+
     if orders_df.empty:
         st.info("Cargue las órdenes de compra para comenzar la conciliación.")
+    elif included_orders.empty:
+        st.info("Todas las OC guardadas están excluidas del cálculo.")
     elif fill_rate_invoice_df.empty and not active.get("fill_rate_use_commercial_invoices", True):
         st.info("Cargue y guarde las facturas de Fill Rate para conciliar las órdenes de compra.")
     else:
         invoices_for_fill_rate = fill_rate_invoice_df if not fill_rate_invoice_df.empty else invoice_df
-        order_summary, fill_detail = reconcile_fill_rate(orders_df, invoices_for_fill_rate, pd.Timestamp.today())
+        order_summary, fill_detail = reconcile_fill_rate(included_orders, invoices_for_fill_rate, pd.Timestamp.today())
 
         # Visible diagnostics: distinguish "data loaded" from "data matched".
-        order_keys = set(orders_df["Orden"].map(canonical_order)) - {""}
+        order_keys = set(included_orders["Orden"].map(canonical_order)) - {""}
         invoice_order_keys = set(
             invoices_for_fill_rate.get("purchase_order", pd.Series(dtype=str)).map(canonical_order)
         ) - {""}
@@ -2739,7 +2767,7 @@ with tab7:
         f1, f2, f3, f4 = st.columns(4)
         f1.metric("Fill Rate vencido", f"{final_rate:.1%}")
         f2.metric("Fill Rate en plazo", f"{provisional_rate:.1%}", help="Es provisional: estas órdenes todavía pueden entregarse")
-        f3.metric("Órdenes guardadas", f"{order_summary['Orden'].nunique():,.0f}")
+        f3.metric("Órdenes incluidas", f"{order_summary['Orden'].nunique():,.0f}")
         f4.metric("Unidades pendientes", f"{order_summary['Pendientes'].sum():,.0f}")
 
         status_filter = st.multiselect("Mostrar", ["En plazo", "Completa", "Incumplida", "Revisar"], default=["En plazo", "Incumplida"])
