@@ -819,11 +819,11 @@ def blank_bundle():
 
 def pack_bundle(bundle):
     data = {
-        "version": 4,
+        "version": 5,
         "tables": {name: bundle.get(name, blank_bundle()[name]).to_json(orient="records", date_format="iso") for name in ["forecast", "stock", "lots", "invoices", "fill_rate_invoices", "orders", "weekly_order"]},
         "cutoff": None if pd.isna(bundle["cutoff"]) else pd.Timestamp(bundle["cutoff"]).isoformat(),
         "fill_rate_use_commercial_invoices": bundle.get("fill_rate_use_commercial_invoices", True),
-        "fill_rate_excluded_orders": bundle.get("fill_rate_excluded_orders", []),
+        "fill_rate_excluded_orders": bundle.get("fill_rate_excluded_orders"),
     }
     return base64.b64encode(zlib.compress(json.dumps(data).encode("utf-8"), level=9)).decode("ascii")
 
@@ -836,11 +836,13 @@ def unpack_bundle(encoded):
     if len(raw) > 30_000_000 or inflater.unconsumed_tail or not inflater.eof:
         raise ValueError("Copia guardada demasiado grande o dañada")
     data = json.loads(raw)
-    if data.get("version") not in [1, 2, 3, 4]:
+    if data.get("version") not in [1, 2, 3, 4, 5]:
         raise ValueError("Versión de copia no compatible")
     bundle = blank_bundle()
     bundle["fill_rate_use_commercial_invoices"] = data.get("fill_rate_use_commercial_invoices", True)
-    bundle["fill_rate_excluded_orders"] = data.get("fill_rate_excluded_orders", [])
+    bundle["fill_rate_excluded_orders"] = data.get("fill_rate_excluded_orders")
+    if bundle["fill_rate_excluded_orders"] == [] and data.get("version") < 5:
+        bundle["fill_rate_excluded_orders"] = None
     for name in ["forecast", "stock", "lots", "invoices", "fill_rate_invoices", "orders", "weekly_order"]:
         if name in data["tables"]:
             bundle[name] = pd.read_json(io.StringIO(data["tables"][name]), orient="records", dtype={"code": str}, convert_dates=False)
@@ -2563,7 +2565,7 @@ with tab7:
             active["fill_rate_invoices"] = empty_fill["fill_rate_invoices"]
             active["orders"] = empty_fill["orders"]
             active["fill_rate_use_commercial_invoices"] = False
-            active["fill_rate_excluded_orders"] = []
+            active["fill_rate_excluded_orders"] = None
             st.session_state.storage_command = {
                 "action": "save", "revision": uuid.uuid4().hex, "payload": pack_bundle(active),
             }
@@ -2702,23 +2704,29 @@ with tab7:
     if not orders_df.empty:
         saved_keys = orders_df["Orden"].map(canonical_order)
         order_labels = dict(zip(saved_keys, orders_df["Cliente"]))
-        excluded_orders = set(active.get("fill_rate_excluded_orders", []))
+        excluded_orders = active.get("fill_rate_excluded_orders")
+        if excluded_orders is None:
+            excluded_orders = [
+                order for order in ("4618910177", "5401522134")
+                if commercial_company == "ZICO" and order_labels.get(order) == "El Rosado"
+            ]
+        excluded_orders = set(excluded_orders).intersection(order_labels)
         selected_exclusions = st.multiselect(
             "Excluir OC guardadas del Fill Rate",
             options=sorted(order_labels),
-            default=sorted(excluded_orders.intersection(order_labels)),
+            default=sorted(excluded_orders),
             format_func=lambda order: f"{order} · {order_labels[order]}",
-            key=f"excluded_fill_orders_{fill_widget_scope}",
+            key=f"excluded_fill_orders_auto_{fill_widget_scope}",
         )
-        if st.button("Aplicar exclusiones", key=f"apply_exclusions_{fill_widget_scope}"):
+        if set(selected_exclusions) != excluded_orders:
             active["fill_rate_excluded_orders"] = selected_exclusions
             st.session_state.storage_command = {
                 "action": "save", "revision": uuid.uuid4().hex, "payload": pack_bundle(active),
             }
             st.rerun()
         included_orders = orders_df.loc[~saved_keys.isin(excluded_orders)]
-        if excluded_orders.intersection(order_labels):
-            st.caption(f"{len(excluded_orders.intersection(order_labels))} OC excluidas del cálculo. Puedes volver a incluirlas desde el selector.")
+        if excluded_orders:
+            st.caption(f"{len(excluded_orders)} OC excluidas del cálculo. Puedes volver a incluirlas desde el selector.")
 
     if orders_df.empty:
         st.info("Cargue las órdenes de compra para comenzar la conciliación.")
