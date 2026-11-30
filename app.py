@@ -822,6 +822,7 @@ def pack_bundle(bundle):
         "version": 4,
         "tables": {name: bundle.get(name, blank_bundle()[name]).to_json(orient="records", date_format="iso") for name in ["forecast", "stock", "lots", "invoices", "fill_rate_invoices", "orders", "weekly_order"]},
         "cutoff": None if pd.isna(bundle["cutoff"]) else pd.Timestamp(bundle["cutoff"]).isoformat(),
+        "fill_rate_use_commercial_invoices": bundle.get("fill_rate_use_commercial_invoices", True),
     }
     return base64.b64encode(zlib.compress(json.dumps(data).encode("utf-8"), level=9)).decode("ascii")
 
@@ -837,6 +838,7 @@ def unpack_bundle(encoded):
     if data.get("version") not in [1, 2, 3, 4]:
         raise ValueError("Versión de copia no compatible")
     bundle = blank_bundle()
+    bundle["fill_rate_use_commercial_invoices"] = data.get("fill_rate_use_commercial_invoices", True)
     for name in ["forecast", "stock", "lots", "invoices", "fill_rate_invoices", "orders", "weekly_order"]:
         if name in data["tables"]:
             bundle[name] = pd.read_json(io.StringIO(data["tables"][name]), orient="records", dtype={"code": str}, convert_dates=False)
@@ -1663,6 +1665,9 @@ with st.sidebar:
 
     can_update = "validated_bundle" in st.session_state and not (summary or {}).get("errors")
     if st.button("Cargar y actualizar dashboard", disabled=not can_update, use_container_width=True):
+        for field in ("fill_rate_invoices", "orders", "fill_rate_use_commercial_invoices"):
+            if field in st.session_state.active_bundle:
+                st.session_state.validated_bundle[field] = st.session_state.active_bundle[field]
         st.session_state.active_bundle = st.session_state.validated_bundle
         st.session_state.storage_loaded = True
         st.session_state.storage_command = {"action": "save", "revision": uuid.uuid4().hex, "payload": pack_bundle(st.session_state.active_bundle)}
@@ -2541,10 +2546,36 @@ with tab7:
     st.subheader("Fill Rate: ¿cuánto entregamos de cada orden?")
     st.caption("La factura se concilia por número de orden de compra + SKU. Las órdenes que todavía no vencen se muestran 'En plazo' y no cuentan como incumplimiento.")
 
+    reset_fill_key = f"fill_rate_reset_{company_slug}"
+    fill_generation_key = f"fill_rate_generation_{company_slug}"
+    fill_generation = st.session_state.get(fill_generation_key, 0)
+    fill_widget_scope = f"{company_slug}_{fill_generation}"
+    fill_review_key = f"fill_rate_order_review_{fill_widget_scope}"
+    if st.button(f"Borrar datos de Fill Rate · {commercial_company}", key=f"open_{reset_fill_key}"):
+        st.session_state[reset_fill_key] = True
+    if st.session_state.get(reset_fill_key):
+        st.warning(f"Se eliminarán las facturas y OC guardadas en Fill Rate de {commercial_company}. Podrás volver a cargar los PDF.")
+        confirm_fill, cancel_fill = st.columns(2)
+        if confirm_fill.button("Borrar facturas y OC", key=f"confirm_{reset_fill_key}", type="primary"):
+            empty_fill = blank_bundle()
+            active["fill_rate_invoices"] = empty_fill["fill_rate_invoices"]
+            active["orders"] = empty_fill["orders"]
+            active["fill_rate_use_commercial_invoices"] = False
+            st.session_state.storage_command = {
+                "action": "save", "revision": uuid.uuid4().hex, "payload": pack_bundle(active),
+            }
+            st.session_state[fill_generation_key] = fill_generation + 1
+            st.session_state.pop(reset_fill_key, None)
+            st.session_state.storage_notice = f"Fill Rate de {commercial_company} quedó vacío."
+            st.rerun()
+        if cancel_fill.button("Cancelar", key=f"cancel_{reset_fill_key}"):
+            st.session_state.pop(reset_fill_key, None)
+            st.rerun()
+
     st.markdown("#### 1. Facturas para conciliar")
     st.caption("Estas facturas se guardan únicamente para el Fill Rate. No cambian las ventas, el forecast ni el stock de las otras pestañas.")
     fill_rate_pdfs = st.file_uploader(
-        "Cargar facturas del mes (.pdf)", type="pdf", accept_multiple_files=True, key="fill_rate_invoice_pdf"
+        "Cargar facturas del mes (.pdf)", type="pdf", accept_multiple_files=True, key=f"fill_rate_invoice_pdf_{fill_widget_scope}"
     )
     st.caption("Puede cargar varios PDF. El número de factura evita duplicados aunque repita un archivo acumulado.")
     if fill_rate_pdfs:
@@ -2578,7 +2609,7 @@ with tab7:
 
     st.markdown("#### 2. Órdenes de compra")
     historical_order_files = st.file_uploader(
-        "Agregar órdenes de compra (.pdf)", type="pdf", accept_multiple_files=True, key="fill_rate_order_pdfs"
+        "Agregar órdenes de compra (.pdf)", type="pdf", accept_multiple_files=True, key=f"fill_rate_order_pdfs_{fill_widget_scope}"
     )
     st.caption("En este segundo cargador coloque solamente pedidos. Si aparece Facturas (41).pdf aquí, quítelo con la X.")
     if historical_order_files:
@@ -2595,7 +2626,7 @@ with tab7:
                 repeated_files = int(imported_orders["Ya guardada"].sum())
                 # A Styler keeps showing the values parsed from the PDF unless we
                 # reapply the data-editor changes before validating and coloring.
-                review_edits = st.session_state.get("fill_rate_order_review", {}).get("edited_rows", {})
+                review_edits = st.session_state.get(fill_review_key, {}).get("edited_rows", {})
                 for row_index, changes in review_edits.items():
                     position = int(row_index)
                     if position >= len(imported_orders):
@@ -2619,7 +2650,7 @@ with tab7:
 
                 review = st.data_editor(
                     imported_orders.style.apply(color_order_row, axis=1),
-                    width="stretch", hide_index=True, num_rows="fixed", key="fill_rate_order_review",
+                    width="stretch", hide_index=True, num_rows="fixed", key=fill_review_key,
                     disabled=["Cliente", "Orden", "Fecha pedido", "Fecha inicio", "Fecha límite", "Producto en pedido", "Referencia cliente", "Cajas", "Unidades por caja", "Archivo", "Revisión", "Ya guardada"],
                     column_config={
                         "Fecha pedido": st.column_config.DateColumn(format="DD/MM/YYYY"), "Fecha inicio": st.column_config.DateColumn(format="DD/MM/YYYY"),
@@ -2630,7 +2661,7 @@ with tab7:
                 )
                 # Use the edited cells explicitly as the source of truth. This
                 # avoids a one-refresh delay when Streamlit receives the edit.
-                for row_index, changes in st.session_state.get("fill_rate_order_review", {}).get("edited_rows", {}).items():
+                for row_index, changes in st.session_state.get(fill_review_key, {}).get("edited_rows", {}).items():
                     position = int(row_index)
                     if position >= len(review):
                         continue
@@ -2665,6 +2696,8 @@ with tab7:
 
     if orders_df.empty:
         st.info("Cargue las órdenes de compra para comenzar la conciliación.")
+    elif fill_rate_invoice_df.empty and not active.get("fill_rate_use_commercial_invoices", True):
+        st.info("Cargue y guarde las facturas de Fill Rate para conciliar las órdenes de compra.")
     else:
         invoices_for_fill_rate = fill_rate_invoice_df if not fill_rate_invoice_df.empty else invoice_df
         order_summary, fill_detail = reconcile_fill_rate(orders_df, invoices_for_fill_rate, pd.Timestamp.today())
