@@ -1287,6 +1287,345 @@ def validate_bundle(forecast_data, stock_data, invoice_data, new_invoice_data=No
 # Dos controles comerciales dentro de la misma aplicación. Cada empresa usa
 # claves de navegador distintas para evitar que forecast, stock, facturas,
 # pedidos, rentabilidad o cierres se mezclen entre sí.
+ROSADO_TARGETS = {"2027-01": 40000, "2027-02": 42000, "2027-03": 43000}
+ROSADO_FORECAST = [
+    ("01020019", "7862123515891", "Coco ZICO 190 ml", "Unidad", 1.9692, False, 5050, 5150, 5100),
+    ("01020002", "7862123510391", "Coco ZICO 450 ml", "Unidad", 5.32, False, 1600, 1700, 1750),
+    ("01020018", "7862123515815", "Coco ZICO 900 ml x2", "Pack", 9.0483, False, 750, 800, 825),
+    ("13020001", "7862123516430", "Chía ZICO 80 g", "Unidad", .70, False, 9500, 10000, 10200),
+    ("13020002", "7862123516447", "Linaza ZICO 100 g", "Unidad", .40, True, 5500, 5750, 6000),
+    ("02020002", "7862123516478", "Almidón de yuca ZICO 320 g", "Unidad", .70, True, 1600, 1700, 1800),
+    ("01010016", "7862123511916", "Coco MCT Karay 250 ml", "Unidad", 4.3833, False, 475, 500, 525),
+    ("01020013", "7862123515570", "Coco ZICO para fritura 220 ml", "Unidad", 2.9192, False, 650, 700, 725),
+    ("01020017", "7862123515846", "Coco MCT spray Karay 250 ml", "Unidad", 4.80, True, 140, 150, 160),
+    ("03120001", "7862123513712", "Crema de pistacho Karay 190 g", "Unidad", 7.00, True, 20, 25, 30),
+    ("01140001", "7861003037553", "Sunshine", "Unidad", 0., False, 0, 0, 0),
+]
+ROSADO_FIELDS = {
+    "fecha": ("fecha", "fecha de factura", "fecha de emision", "invoice date"),
+    "tipo": ("tipo", "tipo de documento", "move type"),
+    "documento": ("documento", "numero", "numero de documento", "numero de factura", "factura"),
+    "estado": ("estado", "state"),
+    "cliente": ("cliente", "partner", "contacto"),
+    "empresa": ("empresa", "compania", "empresa emisora", "company"),
+    "sku": ("sku", "ean", "codigo", "referencia interna", "codigo de barras", "codigo interno"),
+    "cantidad": ("cantidad", "quantity"),
+    "subtotal": ("subtotal", "subtotal sin iva", "importe sin impuestos", "subtotal sin impuestos"),
+    "id_linea": ("id linea", "id de linea", "identificador de linea", "id externo de linea"),
+}
+
+
+def rosado_label(value):
+    normalized = unicodedata.normalize("NFKD", str(value).casefold())
+    return re.sub(r"[^a-z0-9]+", " ", "".join(c for c in normalized if not unicodedata.combining(c))).strip()
+
+
+def rosado_id(value):
+    value = str(value).strip()
+    sku = re.search(r"\[(\d+)\]", value)
+    if sku:
+        value = sku.group(1)
+    if value.isdecimal() and len(value) == 7:
+        value = value.zfill(8)
+    return value
+
+
+def rosado_amount(value):
+    value = str(value).strip().replace("$", "").replace(" ", "")
+    if "," in value:
+        value = value.replace(".", "").replace(",", ".") if value.rfind(",") > value.rfind(".") else value.replace(",", "")
+    return float(value)
+
+
+def rosado_invoice_preview(raw, mapping, saved):
+    seen_ids = {row["id_linea"]: row for row in saved if row["id_linea"]}
+    seen_signatures = {tuple(row[field] for field in ROSADO_FIELDS if field != "id_linea") for row in saved}
+    preview = []
+    for index, source in enumerate(raw.to_dict("records"), 2):
+        row = {field: str(source.get(column, "")).strip() for field, column in mapping.items()}
+        row.setdefault("id_linea", "")
+        status, reason = "Válida", ""
+        customer = rosado_label(row["cliente"])
+        company = rosado_label(row["empresa"])
+        kind = rosado_label(row["tipo"])
+        if customer not in {"corporacion el rosado", "corporacion el rosado sa", "corporacion el rosado s a", "0990004196001"} or company not in {"zico", "sociedad civil y comercial zico", "1792651948001"}:
+            status, reason = "Excluida", "Cliente o emisor fuera del alcance"
+        elif rosado_label(row["estado"]) not in {"publicado", "publicada", "posted"}:
+            status, reason = "Excluida", "Documento sin estado publicado"
+        else:
+            try:
+                if kind not in {"factura", "factura de cliente", "out invoice", "customer invoice", "nota de credito", "nota de credito de cliente", "out refund", "credit note", "customer credit note"}:
+                    raise ValueError("Tipo de documento no reconocido")
+                if not row["documento"] or not row["sku"]:
+                    raise ValueError("Falta documento o SKU/EAN")
+                row["tipo"] = "Nota de crédito" if kind in {"nota de credito", "nota de credito de cliente", "out refund", "credit note", "customer credit note"} else "Factura"
+                row["fecha"] = pd.Timestamp(pd.to_datetime(row["fecha"], dayfirst=not bool(re.match(r"^\d{4}-", row["fecha"])))).date().isoformat()
+                row["sku"] = rosado_id(row["sku"])
+                row["empresa"], row["cliente"], row["estado"] = "ZICO", "Corporación El Rosado", "Publicado"
+                for field in ("cantidad", "subtotal"):
+                    amount = rosado_amount(row[field])
+                    if not float("-inf") < amount < float("inf"):
+                        raise ValueError("Cantidad o subtotal inválido")
+                    row[field] = -abs(amount) if row["tipo"] == "Nota de crédito" else amount
+                signature = tuple(row[field] for field in ROSADO_FIELDS if field != "id_linea")
+                line_id = row["id_linea"]
+                if line_id and line_id in seen_ids:
+                    previous = seen_ids[line_id]
+                    same = all(previous[field] == row[field] for field in ROSADO_FIELDS)
+                    status, reason = ("Duplicada", "ID de línea ya registrado") if same else ("Revisar", "ID de línea con valores distintos")
+                elif not line_id and signature in seen_signatures:
+                    status, reason = "Revisar", "Coincidencia sin ID de línea"
+                if status == "Válida" and line_id:
+                    seen_ids[line_id] = row
+                seen_signatures.add(signature)
+            except (ValueError, TypeError) as exc:
+                status, reason = "Revisar", str(exc)
+        preview.append({"fila": index, "resultado": status, "motivo": reason, **row})
+    return pd.DataFrame(preview)
+
+
+def rosado_view():
+    st.title("ZICO · Corporación El Rosado")
+    st.caption("Control comercial T1 2027 · USD sin IVA · Ecuador continental")
+    data = st.session_state.setdefault("rosado_data", {})
+    command = st.session_state.get("rosado_command", {"action": "load", "revision": "initial", "payload": ""})
+    result = browser_store(**command, storage_key="control-comercial-el-rosado-v1", key="rosado_browser_store")
+    if isinstance(result, dict) and result.get("action") == "loaded" and not st.session_state.get("rosado_loaded"):
+        st.session_state.rosado_loaded = True
+        if result.get("payload"):
+            try:
+                st.session_state.rosado_data = json.loads(zlib.decompress(base64.b64decode(result["payload"])))
+            except (ValueError, zlib.error):
+                st.warning("No se pudo recuperar el corte guardado.")
+        st.rerun()
+    if isinstance(result, dict) and result.get("action") == "error":
+        st.error("El navegador no pudo guardar los datos. Conserva los archivos originales.")
+
+    def save():
+        payload = base64.b64encode(zlib.compress(json.dumps(data, ensure_ascii=False).encode())).decode()
+        st.session_state.rosado_command = {"action": "save", "revision": uuid.uuid4().hex, "payload": payload}
+        st.rerun()
+
+    saved = data.get("invoices", [])
+    st.subheader("1. Cargar facturación de Odoo")
+    upload = st.file_uploader("Líneas de factura (.xlsx o .csv)", type=["xlsx", "csv"], key="rosado_invoice_upload")
+    if upload:
+        try:
+            source = io.BytesIO(upload.getvalue())
+            raw = pd.read_csv(source, sep=None, engine="python", dtype=str, keep_default_na=False) if upload.name.lower().endswith(".csv") else pd.read_excel(source, dtype=str, keep_default_na=False)
+            columns = list(raw)
+            mapping = {}
+            with st.expander("Correspondencia de columnas", expanded=True):
+                fields = st.columns(3)
+                for position, (field, aliases) in enumerate(ROSADO_FIELDS.items()):
+                    options = [""] + columns
+                    guess = next((column for column in columns if rosado_label(column) in aliases), "")
+                    mapping[field] = fields[position % 3].selectbox(field.replace("_", " ").capitalize(), options, index=options.index(guess), key=f"rosado_column_{field}")
+            required = [field for field in ROSADO_FIELDS if field != "id_linea"]
+            if any(not mapping[field] for field in required):
+                st.info("Selecciona las columnas obligatorias. El ID de línea es opcional.")
+            elif not raw.empty:
+                preview = rosado_invoice_preview(raw, mapping, saved)
+                counts = preview.resultado.value_counts()
+                st.caption(" · ".join(f"{label}: {counts.get(label, 0)}" for label in ["Válida", "Duplicada", "Excluida", "Revisar"]))
+                st.dataframe(preview, hide_index=True)
+                dubious = preview.loc[preview.motivo.eq("Coincidencia sin ID de línea"), "fila"].tolist()
+                approved = st.multiselect("Coincidencias verificadas como líneas distintas", dubious)
+                accepted = preview.loc[preview.resultado.eq("Válida") | preview.fila.isin(approved), list(ROSADO_FIELDS)]
+                batch_id = file_signature(upload)[1:]
+                batches = data.setdefault("loads", [])
+                repeated_batch = any(entry.get("archivo_id") == list(batch_id) for entry in batches)
+                if repeated_batch:
+                    st.caption("Este archivo ya se procesó. Las filas dudosas quedan visibles para revisar.")
+                if st.button("Confirmar carga válida", type="primary", disabled=accepted.empty or repeated_batch):
+                    data["invoices"] = saved + accepted.to_dict("records")
+                    batches.append({"archivo": upload.name, "archivo_id": list(batch_id), "cargado en Ecuador": pd.Timestamp.now(tz="America/Guayaquil").strftime("%d/%m/%Y %H:%M"), "corte": max(row["fecha"] for row in data["invoices"]), **{key: int(value) for key, value in counts.items()}, "aceptadas": len(accepted)})
+                    save()
+        except (ValueError, OSError, UnicodeError) as exc:
+            st.error(f"No se pudo leer el archivo: {exc}")
+
+    catalog_columns = ["SKU", "EAN", "Producto", "Unidad comercial", "Precio neto", "Provisional", *ROSADO_TARGETS]
+    catalog = pd.DataFrame(data.get("catalog", [dict(zip(catalog_columns, row)) for row in ROSADO_FORECAST]))
+    if "Estado" not in catalog:
+        catalog["Estado"] = ["Pendiente de habilitación y pedido" if sku == "01140001" else "Activo" for sku in catalog.SKU]
+    ids = {rosado_id(value): row.SKU for row in catalog.itertuples() for value in (row.SKU, row.EAN) if value}
+    fact = pd.DataFrame(saved, columns=list(ROSADO_FIELDS))
+    fact["sku"] = fact.sku.map(lambda value: ids.get(value, value))
+    fact["fecha"] = pd.to_datetime(fact.fecha)
+    cut = fact.fecha.max()
+    now = pd.Timestamp.now(tz="America/Guayaquil").tz_localize(None).normalize()
+    st.subheader("2. Ver la brecha")
+    month = st.selectbox("Mes de control", list(ROSADO_TARGETS), format_func=lambda value: {"2027-01": "Enero 2027", "2027-02": "Febrero 2027", "2027-03": "Marzo 2027"}[value])
+    start = pd.Timestamp(month + "-01")
+    end = start + pd.offsets.MonthEnd()
+    monthly = fact.loc[fact.fecha.between(start, end)]
+    quarter = fact.loc[fact.fecha.between("2027-01-01", "2027-03-31")]
+    month_cut = min(end, cut) if pd.notna(cut) else min(end, now)
+    week_start = month_cut - pd.Timedelta(days=month_cut.dayofweek)
+    weekly = fact.loc[fact.fecha.between(week_start, month_cut)]
+    actual = float(monthly.subtotal.sum())
+    target = ROSADO_TARGETS[month]
+    gap = max(0., target - actual)
+    remaining_days = max(0, (end - max(start - pd.Timedelta(days=1), month_cut)).days)
+    pace = gap * 7 / remaining_days if remaining_days else None
+    st.caption(f"Último corte disponible: {cut:%d/%m/%Y} · Semana del {week_start:%d/%m} al {month_cut:%d/%m}" if pd.notna(cut) else "Sin facturación cargada.")
+    cards = st.columns(3)
+    cards[0].metric("Facturación de la semana", f"${weekly.subtotal.sum():,.2f}" if pd.notna(cut) else "—")
+    cards[1].metric("Facturación del mes", f"${actual:,.2f}", f"{actual / target:.1%} de la meta")
+    cards[2].metric("Facturación T1", f"${quarter.subtotal.sum():,.2f}", f"{quarter.subtotal.sum() / 125000:.1%} de $125.000")
+    cards = st.columns(3)
+    cards[0].metric("Faltante del mes", f"${gap:,.2f}")
+    cards[1].metric("Faltante del trimestre", f"${max(0, 125000 - quarter.subtotal.sum()):,.2f}")
+    cards[2].metric("Ritmo requerido por semana", f"${pace:,.2f}" if pace is not None else "Mes cerrado")
+
+    orders = pd.DataFrame(data.get("orders", []), columns=["OC", "SKU", "Fecha prevista", "Neto pendiente USD", "Confirmada"])
+    due = pd.to_datetime(orders["Fecha prevista"], errors="coerce")
+    coverage = float(pd.to_numeric(orders.loc[due.between(max(start, month_cut), end) & orders.Confirmada.eq(True), "Neto pendiente USD"], errors="coerce").sum())
+    st.caption(f"Órdenes confirmadas facturables dentro del mes: ${coverage:,.2f}. Cubren ${min(gap, coverage):,.2f} de la brecha.")
+
+    view = st.radio("Detalle por producto", ["Mes", "Semana", "Trimestre"], horizontal=True)
+    detail_week = week_start
+    if view == "Semana":
+        first_monday = start - pd.Timedelta(days=start.dayofweek)
+        weeks = list(pd.date_range(first_monday, end, freq="W-MON"))
+        detail_week = st.selectbox(
+            "Semana del detalle", weeks,
+            index=weeks.index(week_start) if week_start in weeks else 0,
+            format_func=lambda value: f"{max(start, value):%d/%m} al {min(end, value + pd.Timedelta(days=6)):%d/%m}",
+        )
+    chosen = monthly if view == "Mes" else monthly.loc[monthly.fecha.between(detail_week, detail_week + pd.Timedelta(days=6))] if view == "Semana" else quarter
+    def product_table(lines, period):
+        table = catalog.copy()
+        totals = lines.groupby("sku")[["cantidad", "subtotal"]].sum()
+        unknown = totals.index.difference(table.SKU)
+        if len(unknown):
+            table = pd.concat([table, pd.DataFrame({"SKU": unknown, "Producto": unknown, "Unidad comercial": "Sin clasificar", "Estado": "Revisar referencia"})], ignore_index=True)
+        table["Unidades objetivo"] = table[list(ROSADO_TARGETS)].sum(axis=1) if period == "Trimestre" else table[month]
+        if period == "Semana":
+            overlap = max(0, (min(end, detail_week + pd.Timedelta(days=6)) - max(start, detail_week)).days + 1)
+            table["Unidades objetivo"] *= overlap / end.day
+        table["Unidades facturadas"] = table.SKU.map(totals.cantidad).fillna(0)
+        table["Facturado USD"] = table.SKU.map(totals.subtotal).fillna(0)
+        table["Objetivo USD"] = table["Unidades objetivo"] * table["Precio neto"]
+        table["Brecha USD"] = table["Objetivo USD"] - table["Facturado USD"]
+        table["Precio neto efectivo"] = table["Facturado USD"] / table["Unidades facturadas"].where(table["Unidades facturadas"].ne(0))
+        return table.sort_values("Brecha USD", ascending=False)
+
+    products = product_table(chosen, view)
+    filters = st.columns(2)
+    sku_filter = filters[0].multiselect("SKU", products.SKU.tolist())
+    status_filter = filters[1].multiselect("Estado comercial", sorted(products.Estado.unique()))
+    shown = products.loc[(products.SKU.isin(sku_filter) if sku_filter else True) & (products.Estado.isin(status_filter) if status_filter else True)] if sku_filter or status_filter else products
+    shown = shown[["SKU", "Producto", "Unidad comercial", "Unidades objetivo", "Unidades facturadas", "Objetivo USD", "Facturado USD", "Brecha USD", "Precio neto efectivo", "Estado", "Provisional"]]
+    st.dataframe(shown, hide_index=True, column_config={"Provisional": st.column_config.CheckboxColumn("Precio provisional")})
+
+    st.subheader("3. Abrir las tres acciones de la semana")
+    monthly_products = product_table(monthly, "Mes")
+    priorities = monthly_products.loc[monthly_products["Brecha USD"].gt(0)].head(3)
+    fallback = monthly_products.loc[~monthly_products.SKU.isin(priorities.SKU)]
+    priorities = pd.concat([priorities, fallback]).head(3)
+    actions = []
+    due_date = now + pd.Timedelta(days=2)
+    for priority, row in enumerate(priorities.to_dict("records"), 1):
+        price_check = bool(row["Provisional"])
+        actions.append({
+            "Prioridad": priority, "Producto": row["Producto"],
+            "Acción": "Validar precio neto y margen con Finanzas" if price_check else "Asegurar la siguiente OC y confirmar fecha de facturación",
+            "Responsable": "Diego Vinueza", "Fecha": due_date.strftime("%d/%m/%Y"),
+            "KPI": "Precio y margen validados" if price_check else "Unidades confirmadas y fecha de facturación",
+            "Impacto neto": "Faltan costo y precio aprobado" if price_check else "Faltan unidades incrementales confirmadas y precio neto",
+        })
+    report = {
+        "corte": cut.strftime("%d/%m/%Y") if pd.notna(cut) else "Sin corte",
+        "mes": month, "facturacion_usd": actual, "avance": actual / target, "faltante_usd": gap,
+        "ritmo_semanal": pace, "sku_brecha": priorities[["SKU", "Producto", "Brecha USD"]].fillna(0).to_dict("records"),
+        "acciones": actions,
+    }
+    with st.expander("Reporte semanal KAM"):
+        st.markdown(f"**Cómo vamos.** ${actual:,.2f} facturados en {month}, {actual / target:.1%} de la meta. Corte {report['corte']}.")
+        st.markdown(f"**Qué nos falta.** ${gap:,.2f}. " + (f"Ritmo de ${pace:,.2f} por semana." if pace is not None else "Periodo cerrado."))
+        st.dataframe(report["sku_brecha"], hide_index=True)
+        st.markdown("**Qué hacemos ahora**")
+        st.dataframe(actions, hide_index=True)
+        if st.button("Guardar reporte semanal"):
+            data.setdefault("reports", []).append(report)
+            save()
+
+    with st.expander("Editar forecast y referencias"):
+        st.caption(f"Forecast inicial T1: ${sum(row[4] * sum(row[6:]) for row in ROSADO_FORECAST):,.2f}. Los precios provisionales requieren validación de Finanzas.")
+        edited = st.data_editor(catalog, hide_index=True, num_rows="dynamic", column_config={"SKU": st.column_config.TextColumn(), "EAN": st.column_config.TextColumn(), "Provisional": st.column_config.CheckboxColumn("Precio provisional")})
+        if st.button("Guardar forecast"):
+            edited = edited.fillna({"EAN": "", "Estado": "Activo", "Provisional": False})
+            edited["SKU"] = edited.SKU.fillna("").map(rosado_id)
+            edited["EAN"] = edited.EAN.astype(str).str.strip()
+            numeric = edited[["Precio neto", *ROSADO_TARGETS]].apply(pd.to_numeric, errors="coerce")
+            if edited.SKU.eq("").any() or edited.SKU.duplicated().any() or edited.loc[edited.EAN.ne(""), "EAN"].duplicated().any() or numeric.isna().any().any() or numeric.lt(0).any().any() or len(edited) < 3:
+                st.error("Completa SKU únicos, EAN sin repetir y metas y precios no negativos. Conserva al menos tres referencias.")
+            else:
+                edited[numeric.columns] = numeric
+                data["catalog"] = edited.to_dict("records")
+                save()
+    with st.expander("Órdenes confirmadas pendientes"):
+        st.caption("Registra el saldo neto por OC y SKU con la fecha prevista de facturación.")
+        edited_orders = st.data_editor(orders, hide_index=True, num_rows="dynamic")
+        if st.button("Guardar órdenes confirmadas"):
+            data["orders"] = json.loads(edited_orders.to_json(orient="records", date_format="iso"))
+            save()
+    with st.expander("Promociones y seguimiento de Trade"):
+        default_promos = [{"Desde": "2026-12-14", "Hasta": "2026-12-28", "SKU": sku, "Descuento %": 10., "Volumen objetivo": 0., "PVP acordado": 0., "Estado": "Enviada, pendiente de confirmación", "Trade": sku != "13020001"} for sku in ("01020002", "01020018", "13020001")]
+        promos = pd.DataFrame(data.get("promos", default_promos))
+        edit_promos = st.data_editor(promos, hide_index=True, num_rows="dynamic")
+        if st.button("Guardar promociones"):
+            data["promos"] = json.loads(edit_promos.to_json(orient="records", date_format="iso"))
+            save()
+        promo_results = []
+        for promo in promos.to_dict("records"):
+            since, until = pd.to_datetime([promo["Desde"], promo["Hasta"]], errors="coerce")
+            eligible = fact.loc[fact.fecha.between(since, until) & fact.sku.eq(rosado_id(promo["SKU"]))]
+            provisional_price = catalog.set_index("SKU")["Precio neto"].get(rosado_id(promo["SKU"]))
+            confirmed = rosado_label(promo["Estado"]) in {"confirmada", "confirmado", "vigente", "finalizada"}
+            funded = float(eligible.cantidad.sum()) * provisional_price * float(promo["Descuento %"] or 0) / 100 if confirmed and pd.notna(provisional_price) else None
+            promo_results.append({**promo, "Unidades facturadas": eligible.cantidad.sum(), "Facturación neta USD": eligible.subtotal.sum(), "Aporte estimado USD": funded})
+        if promo_results:
+            st.dataframe(promo_results, hide_index=True)
+            st.caption("Seguimiento Trade: " + ", ".join(promos.loc[promos.Trade.eq(True), "SKU"].astype(str)) + ". Responsable Trade para precio en caja, stock y exhibición.")
+    with st.expander("Sell-out de El Rosado"):
+        st.caption("Carga un archivo con columnas Fecha, SKU o EAN, y Unidades. Se usa para rotación.")
+        retail = st.file_uploader("Ventas del portal (.xlsx o .csv)", type=["xlsx", "csv"], key="rosado_sellout")
+        if retail:
+            try:
+                source = io.BytesIO(retail.getvalue())
+                detail = pd.read_csv(source, sep=None, engine="python", dtype=str) if retail.name.lower().endswith(".csv") else pd.read_excel(source, dtype=str)
+                detail.columns = [rosado_label(column) for column in detail.columns]
+                detail = detail.rename(columns={"ean": "sku"})
+                detail = detail[["fecha", "sku", "unidades"]].copy()
+                detail["fecha"] = pd.to_datetime(detail.fecha, dayfirst=True).dt.strftime("%Y-%m-%d")
+                detail["sku"] = detail.sku.map(rosado_id)
+                detail["unidades"] = detail.unidades.map(rosado_amount)
+                st.dataframe(detail, hide_index=True)
+                if st.button("Guardar corte de sell-out"):
+                    data["sellout"] = detail.to_dict("records")
+                    save()
+            except (ValueError, KeyError, TypeError) as exc:
+                st.error(f"Revisa las columnas de sell-out: {exc}")
+        if data.get("sellout"):
+            retail_data = pd.DataFrame(data["sellout"])
+            retail_data["sku"] = retail_data.sku.map(lambda value: ids.get(value, value))
+            retail_cut = pd.to_datetime(retail_data.fecha)
+            retail_month = retail_data.loc[retail_cut.between(start, end)]
+            st.dataframe(retail_month.groupby("sku", as_index=False).agg(Unidades=("unidades", "sum"), Días_con_movimiento=("fecha", "nunique")), hide_index=True)
+    with st.expander("Historial de cargas y reportes"):
+        st.dataframe(data.get("loads", []), hide_index=True)
+        for previous in reversed(data.get("reports", [])):
+            st.write(f"{previous['mes']} · corte {previous['corte']} · ${previous['facturacion_usd']:,.2f} · {previous['avance']:.1%}")
+            st.dataframe(previous["acciones"], hide_index=True)
+
+
+if st.sidebar.radio("Tablero", ["Control comercial", "ZICO · El Rosado"]) == "ZICO · El Rosado":
+    rosado_view()
+    st.stop()
+
+
 commercial_company = st.sidebar.radio(
     "Empresa",
     ["ZICO", "DISLUB"],
