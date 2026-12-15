@@ -296,8 +296,8 @@ def read_pdf(file, audit=False):
     invoice_re = re.compile(r"No\.:\s*(\d{3}-\d{3}-\d{9})")
     issue_date_re = re.compile(r"(?:Fecha de emisi[oó]n:|Issue Date:)\s*(\d{2}/\d{2}/\d{4})", re.I)
     auth_date_re = re.compile(r"(?:N[uú]mero de autorizaci[oó]n:|Authorization No\.:)\s*\n?(\d{8})", re.I)
-    spanish = re.compile(r"^(\d{8})\s+.*?\s([\d.]+,\d{4})\s+([\d.]+,\d{5})\s+.*?\$\s*([\d.]+,\d{2})$")
-    english = re.compile(r"^(\d{8})\s+.*?\s([\d,]+\.\d{4})\s+([\d,]+\.\d{5})\s+.*?\$\s*([\d,]+\.\d{2})$")
+    spanish = re.compile(r"^(\d{7,8})\s+.*?\s([\d.]+,\d{4})\s+([\d.]+,\d{5})\s+.*?\$\s*([\d.]+,\d{2})$")
+    english = re.compile(r"^(\d{7,8})\s+.*?\s([\d,]+\.\d{4})\s+([\d,]+\.\d{5})\s+.*?\$\s*([\d,]+\.\d{2})$")
     # Capture only the order token after OC instead of the whole remainder
     # of the line. The previous expression could turn trailing labels/text into
     # part of the order key and make every Fill Rate match fail silently.
@@ -358,7 +358,7 @@ def read_pdf(file, audit=False):
                 if not match or not invoice or not date:
                     continue
                 qty, price, net = map(number_local, match.groups()[1:])
-                record = {"invoice": invoice, "date": date, "week": min((date.day - 1) // 7 + 1, 5), "customer": customer, "code": match.group(1), "quantity": qty, "unit_price": price, "net_sales": net, "pdf_page": page_no}
+                record = {"invoice": invoice, "date": date, "week": min((date.day - 1) // 7 + 1, 5), "customer": customer, "code": match.group(1).zfill(8), "quantity": qty, "unit_price": price, "net_sales": net, "pdf_page": page_no}
                 records.append(record)
                 if document is not None:
                     document["lines"].append(record)
