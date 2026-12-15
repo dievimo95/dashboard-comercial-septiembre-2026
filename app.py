@@ -278,7 +278,7 @@ def read_stock(file):
     return summary, detail
 
 
-def read_pdf(file):
+def read_pdf(file, audit=False):
     invoice_re = re.compile(r"No\.:\s*(\d{3}-\d{3}-\d{9})")
     issue_date_re = re.compile(r"(?:Fecha de emisi[oó]n:|Issue Date:)\s*(\d{2}/\d{2}/\d{4})", re.I)
     auth_date_re = re.compile(r"(?:N[uú]mero de autorizaci[oó]n:|Authorization No\.:)\s*\n?(\d{8})", re.I)
@@ -292,12 +292,14 @@ def read_pdf(file):
         re.I,
     )
     records, invoice, date, customer, order_by_invoice = [], None, None, "", {}
+    document, documents = None, []
     source = io.BytesIO(file.getvalue()) if hasattr(file, "getvalue") else file
     with pdfplumber.open(source) as pdf:
         for page_no, page in enumerate(pdf.pages, 1):
             text = page.extract_text() or ""
             inv = invoice_re.search(text)
             if inv:
+                date = None
                 invoice = inv.group(1)
                 issued = issue_date_re.search(text)
                 auth = auth_date_re.search(text)
@@ -311,16 +313,43 @@ def read_pdf(file):
                     if ("Nombres y apellidos:" in line or "Partner:" in line) and idx + 1 < len(lines):
                         customer = re.split(r"\s+(?:Fecha de vencimiento:|Due Date:)", lines[idx + 1])[0].strip()
                         break
+                if audit:
+                    header, _, buyer = re.split(r"(Nombres y apellidos:|Partner:)", text, maxsplit=1, flags=re.I) if re.search(r"Nombres y apellidos:|Partner:", text, re.I) else (text, "", "")
+                    issuer_tax = re.search(r"\bRUC\s*:\s*(\d{13})\b", header, re.I)
+                    buyer_tax = re.search(r"\b(?:RUC|C[EÉ]DULA|IDENTIFICACI[ÓO]N)\s*:\s*(\d{13}|\d{10})\b", buyer, re.I)
+                    kind = "Nota de crédito" if re.search(r"(?mi)^\s*(?:NOTA DE CR[EÉ]DITO|CREDIT NOTE)\s*$", header) else "Factura" if re.search(r"(?mi)^\s*(?:FACTURA|INVOICE)\s*$", header) else ""
+                    document = {
+                        "invoice": invoice, "customer": customer, "kind": kind,
+                        "company": "ZICO" if issuer_tax and issuer_tax[1] == "1792651948001" else "",
+                        "buyer_tax": buyer_tax[1] if buyer_tax else "",
+                        "expected_net": None, "purchase_order": "", "start_page": page_no,
+                        "voided": False,
+                        "lines": [],
+                    }
+                    documents.append(document)
             if invoice:
                 order_match = purchase_order_re.search(text)
                 if order_match:
                     order_by_invoice[invoice] = canonical_order(order_match.group(1))
+                    if document is not None:
+                        document["purchase_order"] = order_by_invoice[invoice]
+            if document is not None:
+                if re.search(r"(?mi)^\s*(?:ANULAD[AO]|CANCELAD[AO]|BORRADOR|DRAFT|VOID)\s*$", text):
+                    document["voided"] = True
+                subtotal = re.search(r"(?:Subtotal sin impuestos|Subtotal Without Taxes)\s*\$\s*([\d.,]+)", text, re.I)
+                if subtotal:
+                    document["expected_net"] = rosado_amount(subtotal[1])
             for raw in text.splitlines():
                 match = spanish.match(raw.strip()) or english.match(raw.strip())
                 if not match or not invoice or not date:
                     continue
                 qty, price, net = map(number_local, match.groups()[1:])
-                records.append({"invoice": invoice, "date": date, "week": 1 if date.day <= 7 else 2 if date.day <= 14 else 3 if date.day <= 21 else 4 if date.day <= 28 else 5, "customer": customer, "code": match.group(1), "quantity": qty, "unit_price": price, "net_sales": net, "pdf_page": page_no})
+                record = {"invoice": invoice, "date": date, "week": min((date.day - 1) // 7 + 1, 5), "customer": customer, "code": match.group(1), "quantity": qty, "unit_price": price, "net_sales": net, "pdf_page": page_no}
+                records.append(record)
+                if document is not None:
+                    document["lines"].append(record)
+    if audit:
+        return documents
     result = pd.DataFrame(records)
     if not result.empty:
         result["purchase_order"] = result["invoice"].map(order_by_invoice).fillna("")
@@ -1337,8 +1366,15 @@ def rosado_amount(value):
     return float(value)
 
 
+def kam_document_number(value):
+    text = str(value).strip()
+    match = re.search(r"\b\d{3}-\d{3}-\d{9}\b", text)
+    return match.group() if match else text
+
+
 def rosado_invoice_preview(raw, mapping, saved, account="El Rosado"):
     seen_ids = {row["id_linea"]: row for row in saved if row["id_linea"]}
+    pdf_documents = {(row["tipo"], kam_document_number(row["documento"])) for row in saved if str(row["id_linea"]).startswith("pdf:")}
     seen_signatures = {tuple(row[field] for field in ROSADO_FIELDS if field != "id_linea") for row in saved}
     preview = []
     for index, source in enumerate(raw.to_dict("records"), 2):
@@ -1376,7 +1412,9 @@ def rosado_invoice_preview(raw, mapping, saved, account="El Rosado"):
                     row[field] = -abs(amount) if row["tipo"] == "Nota de crédito" else amount
                 signature = tuple(row[field] for field in ROSADO_FIELDS if field != "id_linea")
                 line_id = row["id_linea"]
-                if line_id and line_id in seen_ids:
+                if (row["tipo"], kam_document_number(row["documento"])) in pdf_documents:
+                    status, reason = "Duplicada", "Documento guardado en la carga general de PDF"
+                elif line_id and line_id in seen_ids:
                     previous = seen_ids[line_id]
                     same = all(previous[field] == row[field] for field in ROSADO_FIELDS)
                     status, reason = ("Duplicada", "ID de línea ya registrado") if same else ("Revisar", "ID de línea con valores distintos")
@@ -1413,7 +1451,8 @@ def rosado_view():
         st.session_state.rosado_command = {"action": "save", "revision": uuid.uuid4().hex, "payload": payload}
         st.rerun()
 
-    saved = data.get("invoices", [])
+    local_saved = data.get("invoices", [])
+    saved = central_kam_invoices("El Rosado", local_saved)
     st.subheader("1. Cargar facturación de Odoo")
     upload = st.file_uploader("Líneas de factura (.xlsx o .csv)", type=["xlsx", "csv"], key="rosado_invoice_upload")
     if upload:
@@ -1445,7 +1484,7 @@ def rosado_view():
                 if repeated_batch:
                     st.caption("Este archivo ya se procesó. Las filas dudosas quedan visibles para revisar.")
                 if st.button("Confirmar carga válida", type="primary", disabled=accepted.empty or repeated_batch):
-                    data["invoices"] = saved + accepted.to_dict("records")
+                    data["invoices"] = local_saved + accepted.to_dict("records")
                     batches.append({"archivo": upload.name, "archivo_id": list(batch_id), "cargado en Ecuador": pd.Timestamp.now(tz="America/Guayaquil").strftime("%d/%m/%Y %H:%M"), "corte": max(row["fecha"] for row in data["invoices"]), **{key: int(value) for key, value in counts.items()}, "aceptadas": len(accepted)})
                     save()
         except (ValueError, OSError, UnicodeError) as exc:
@@ -1789,7 +1828,8 @@ def kam_view(account):
         ])
     catalog = plan.drop_duplicates("sku")
     invoice_cols = list(ROSADO_FIELDS) + ["oc", "unidad", "archivo"]
-    invoices = pd.DataFrame(data.get("facturas", []), columns=invoice_cols)
+    kam_saved = central_kam_invoices(account, data.get("facturas", []))
+    invoices = pd.DataFrame(kam_saved, columns=invoice_cols)
     if not invoices.empty:
         invoices["sku_origen"] = invoices.sku
         invoices["sku"] = [kam_match(sku, "", unit, catalog) for sku, unit in zip(invoices.sku, invoices.unidad)]
@@ -1906,7 +1946,11 @@ def kam_view(account):
     ])
     with inputs:
         st.subheader("Fuentes y cortes")
-        st.dataframe(data.get("sources", []), hide_index=True)
+        shared_sources = [
+            {"fuente": "Carga general PDF", "archivo": name, "corte": max(row["fecha"] for row in kam_saved if row.get("archivo") == name)}
+            for name in sorted({row["archivo"] for row in kam_saved if row.get("id_linea", "").startswith("pdf:")})
+        ]
+        st.dataframe([*data.get("sources", []), *shared_sources], hide_index=True)
         if account == "Santa María":
             with st.expander("Editar metas y forecast de Santa María"):
                 edited_goals = {period: st.number_input(period, min_value=0.01, value=float(targets[period])) for period in KAM_MONTHS}
@@ -1939,7 +1983,7 @@ def kam_view(account):
                     if not all(mapping[key] for key in mandatory):
                         st.info("Selecciona las columnas de Odoo. ID de línea, OC y unidad de venta son opcionales.")
                     elif not raw.empty:
-                        preview = rosado_invoice_preview(raw, mapping, data.get("facturas", []), account)
+                        preview = rosado_invoice_preview(raw, mapping, kam_saved, account)
                         is_valid = preview.resultado.eq("Válida")
                         unmatched = is_valid & pd.Series([not kam_match(sku, "", unit, catalog) for sku, unit in zip(preview.sku, preview.unidad)], index=preview.index)
                         preview.loc[unmatched, "resultado"] = "Sin cruce"
@@ -2189,6 +2233,8 @@ def kam_view(account):
         portfolio_rows = json.loads(portfolio.to_json(orient="records", date_format="iso"))
         export_tables = {"Resumen": [summary], "Portafolio": portfolio_rows, "Acciones": actions, "Pedidos conciliados": json.loads(balance.to_json(orient="records")), **{key: data.get(key, []) for key in ["facturas", "Plan", "Órdenes", "Recepciones", "Inventario", "Sell-out", "Salida CD", "Alcance", "Costos", "promociones", "proyecciones", "sources", "revisiones"]}, "Compromisos": [{"semana": key, **row} for key, rows in data.get("compromisos", {}).items() for row in rows]}
         export_tables["Plan"] = json.loads(plan.to_json(orient="records"))
+        export_tables["facturas"] = kam_saved
+        export_tables["sources"] = [*data.get("sources", []), *shared_sources]
         export_tables.update({key: data[key] for key in ("CRM", "Oportunidades") if key in data})
         payload = json.dumps({"version": 1, "account": account, "data": data, "corte consolidado": export_tables}, ensure_ascii=False)
         st.download_button("Exportar información para KAM Digital · JSON", payload, f"{prefix}.json", mime="application/json")
@@ -2215,7 +2261,160 @@ def kam_view(account):
                 st.error(str(exc))
 
 
-selected_dashboard = st.sidebar.radio("Tablero", ["Control comercial", "ZICO · El Rosado", "ZICO · Corporación Favorita", "KAM DIGITAL – TÍA", "KAM Digital · Santa María"])
+def central_invoice_account(customer, ruc):
+    name = rosado_label(customer)
+    compact = name.replace(" ", "")
+    if ruc == "0990004196001" or compact in {"corporacionelrosado", "corporacionelrosadosa"}:
+        return "El Rosado"
+    if ruc == "0990017514001" or compact in {"tia", "tiendasindustrialesasociadastiasa", "tiendasindustrialesasociadassa", "tiendasindustrialasociadastiasa"}:
+        return "TÍA"
+    if compact in {"corporacionfavorita", "corporacionfavoritaca"}:
+        return "Favorita"
+    if compact in {"megasantamaria", "megasantamariasa"}:
+        return "Santa María"
+    return ""
+
+
+def central_pdf_preview(files, saved):
+    existing = {(doc["kind"], doc["invoice"]): doc for doc in saved}
+    preview, accepted = [], []
+    for file in files:
+        try:
+            parsed = read_pdf(file, audit=True)
+        except Exception as exc:
+            preview.append({"Archivo": file.name, "Resultado": "Revisar", "Motivo": str(exc)})
+            continue
+        if not parsed:
+            preview.append({"Archivo": file.name, "Resultado": "Revisar", "Motivo": "No se detectaron documentos legibles."})
+        for doc in parsed:
+            net = round(sum(line["net_sales"] for line in doc["lines"]), 2)
+            expected = doc.pop("expected_net")
+            account = central_invoice_account(doc["customer"], doc["buyer_tax"])
+            key = (doc["kind"], doc["invoice"])
+            reason = ""
+            if not doc["company"]:
+                reason = "Emisor distinto de ZICO o RUC emisor no identificado."
+            elif doc["voided"]:
+                reason = "El PDF indica que el documento está anulado, cancelado o en borrador."
+            elif not doc["customer"] or not (account or doc["buyer_tax"]):
+                reason = "Comprador no identificado con certeza."
+            elif not doc["kind"] or not doc["lines"] or expected is None or round(abs(net) - abs(expected), 2) != 0:
+                reason = "El tipo, las líneas o el subtotal sin IVA requieren revisión."
+            doc.update(account=account, archivo=file.name)
+            for line in doc["lines"]:
+                line["date"] = line["date"].date().isoformat()
+                if doc["kind"] == "Nota de crédito":
+                    line["quantity"] = -abs(line["quantity"])
+                    line["net_sales"] = -abs(line["net_sales"])
+            previous = existing.get(key)
+            status = "Revisar" if reason else "Nueva"
+            if previous and not reason:
+                identity = lambda item: sorted((line["date"], line["code"], line["quantity"], line["net_sales"]) for line in item["lines"])
+                if identity(previous) == identity(doc) and previous["buyer_tax"] == doc["buyer_tax"]:
+                    status, reason = "Duplicada", "Documento ya incluido"
+                else:
+                    status, reason = "Revisar", "El mismo número de documento tiene un comprador o líneas distintos."
+            if status == "Nueva":
+                existing[key] = doc
+                accepted.append(doc)
+            preview.append({"Archivo": file.name, "Página": doc["start_page"], "Documento": doc["invoice"],
+                            "Empresa": doc["company"], "Cliente": doc["customer"], "Tablero": account or "Control comercial",
+                            "OC": doc["purchase_order"], "Neto sin IVA": round(sum(line["net_sales"] for line in doc["lines"]), 2) if doc["lines"] else None,
+                            "Resultado": status, "Motivo": reason})
+    return preview, accepted
+
+
+def central_kam_invoices(account, local):
+    documents = [doc for doc in st.session_state.get("central_invoice_documents", []) if doc["account"] == account]
+    known = {(doc["kind"], doc["invoice"]) for doc in documents}
+    combined = [row for row in local if (row["tipo"], kam_document_number(row["documento"])) not in known]
+    for doc in documents:
+        for index, line in enumerate(doc["lines"], 1):
+            combined.append({
+                "fecha": line["date"], "tipo": doc["kind"], "documento": doc["invoice"], "estado": "Publicado",
+                "cliente": doc["customer"], "empresa": doc["company"], "sku": line["code"], "cantidad": line["quantity"],
+                "subtotal": line["net_sales"], "id_linea": f"pdf:{doc['kind']}:{doc['invoice']}:{index}",
+                "oc": doc["purchase_order"], "unidad": "", "archivo": doc["archivo"],
+            })
+    return combined
+
+
+def central_operational_invoices(existing, company, period=None):
+    if company != "ZICO":
+        return existing
+    rows = [
+        {**line, "invoice": doc["invoice"] if doc["kind"] == "Factura" else f"NC {doc['invoice']}",
+         "purchase_order": doc["purchase_order"], "archivo": doc["archivo"]}
+        for doc in st.session_state.get("central_invoice_documents", []) for line in doc["lines"]
+    ]
+    if not rows:
+        return existing
+    shared = pd.DataFrame(rows)
+    shared["date"] = pd.to_datetime(shared.date)
+    if period is not None:
+        shared = shared.loc[shared.date.dt.to_period("M").eq(period)]
+    def invoice_key(value):
+        label = str(value).strip()
+        return ("NC" if label.upper().startswith("NC ") else "Factura", kam_document_number(label))
+    shared_keys = set(shared.invoice.map(invoice_key))
+    return pd.concat([existing.loc[~existing["invoice"].map(invoice_key).isin(shared_keys)], shared], ignore_index=True)
+
+
+def central_invoice_upload():
+    st.title("Carga general de facturas PDF · ZICO")
+    st.caption("Carga un PDF acumulado o varios PDF. El reparto alimenta Control Comercial, Fill Rate y los tableros KAM de ZICO.")
+    saved = st.session_state.get("central_invoice_documents", [])
+    st.caption(f"{len(saved)} documentos guardados en el registro compartido de este navegador.")
+    if saved:
+        with st.expander("Historial de facturas compartidas"):
+            st.dataframe(pd.DataFrame([{"Cliente": doc["customer"], "Factura o NC": doc["invoice"], "Archivo": doc["archivo"], "Corte": max(line["date"] for line in doc["lines"])} for doc in saved]), hide_index=True)
+    files = st.file_uploader("Facturas de Odoo (.pdf)", type="pdf", accept_multiple_files=True, key="central_pdf_files")
+    if not files:
+        return
+    signature = tuple(file_signature(file) for file in files)
+    revision = st.session_state.get("central_pdf_saved_revision", "")
+    cache_key = (signature, revision)
+    if st.session_state.get("central_preview_key") != cache_key:
+        with st.spinner("Leyendo y conciliando los PDF…"):
+            st.session_state.central_preview = central_pdf_preview(files, saved)
+            st.session_state.central_preview_key = cache_key
+    preview, accepted = st.session_state.central_preview
+    table = pd.DataFrame(preview)
+    if not table.empty:
+        st.write(table.Resultado.value_counts().to_dict())
+        if accepted:
+            grouped = table.loc[table.Resultado.eq("Nueva")].groupby(["Tablero", "Cliente"], as_index=False).agg(
+                Documentos=("Documento", "count"), Neto_sin_IVA=("Neto sin IVA", "sum"),
+            )
+            st.dataframe(grouped, hide_index=True)
+        st.dataframe(table, hide_index=True)
+    if st.button("Confirmar y distribuir facturas", type="primary", disabled=not accepted):
+        updated = saved + accepted
+        revision = uuid.uuid4().hex
+        payload = base64.b64encode(zlib.compress(json.dumps(updated, ensure_ascii=False).encode())).decode()
+        st.session_state.central_invoice_documents = updated
+        st.session_state.central_pdf_saved_revision = revision
+        st.session_state.central_pdf_command = {"action": "save", "revision": revision, "payload": payload}
+        st.rerun()
+
+
+selected_dashboard = st.sidebar.radio("Tablero", ["Control comercial", "Carga general de facturas PDF", "ZICO · El Rosado", "ZICO · Corporación Favorita", "KAM DIGITAL – TÍA", "KAM Digital · Santa María"])
+central_command = st.session_state.get("central_pdf_command", {"action": "load", "revision": "initial", "payload": ""})
+central_result = browser_store(**central_command, storage_key="zico-facturas-pdf-compartidas-v1", key="central_pdf_store")
+if isinstance(central_result, dict):
+    if central_result.get("action") == "loaded" and not st.session_state.get("central_pdf_loaded"):
+        st.session_state.central_pdf_loaded = True
+        try:
+            if central_result.get("payload"):
+                st.session_state.central_invoice_documents = json.loads(zlib.decompress(base64.b64decode(central_result["payload"])))
+        except (ValueError, zlib.error):
+            st.error("No se pudo recuperar el registro compartido del navegador.")
+        st.rerun()
+    elif central_result.get("action") == "error":
+        st.warning("El navegador no pudo guardar o recuperar el registro compartido.")
+if selected_dashboard == "Carga general de facturas PDF":
+    central_invoice_upload()
+    st.stop()
 if selected_dashboard == "ZICO · El Rosado":
     rosado_view()
     st.stop()
@@ -2621,8 +2820,10 @@ active = st.session_state.active_bundle
 forecast_df = active["forecast"]
 stock_df = active["stock"]
 lots_df = active["lots"]
-invoice_df = active["invoices"]
-fill_rate_invoice_df = active.get("fill_rate_invoices", blank_bundle()["fill_rate_invoices"])
+period = pd.Timestamp(active["cutoff"]).to_period("M") if pd.notna(active["cutoff"]) else None
+invoice_df = central_operational_invoices(active["invoices"], commercial_company, period)
+local_fill_rate_invoices = active.get("fill_rate_invoices", blank_bundle()["fill_rate_invoices"])
+fill_rate_invoice_df = central_operational_invoices(local_fill_rate_invoices, commercial_company)
 orders_df = active.get("orders", blank_bundle()["orders"])
 
 if forecast_df.empty or stock_df.empty or invoice_df.empty:
@@ -2635,7 +2836,7 @@ if forecast_df.empty or stock_df.empty or invoice_df.empty:
     st.info("Después pulse **Prevalidar información**. Si los datos están conformes, se habilitará **Cargar y actualizar dashboard**.")
     st.stop()
 
-cutoff = pd.Timestamp(active["cutoff"])
+cutoff = pd.Timestamp(invoice_df["date"].max())
 forecast_period = None
 if commercial_company == "DISLUB" and {"forecast_start", "forecast_end"}.issubset(forecast_df):
     start, end = map(pd.Timestamp, forecast_df[["forecast_start", "forecast_end"]].iloc[0])
@@ -3530,7 +3731,7 @@ with tab7:
                 st.write(f"Se leyeron **{parsed_fill_invoices['invoice'].nunique()} facturas**, **{len(parsed_fill_invoices)} líneas** y **{orders_read} facturas con orden de compra**.")
                 if st.button("Guardar facturas y conciliar", type="primary", key="save_fill_rate_invoices"):
                     combined_fill_invoices, accepted_fill_invoices, repeated_fill_ids, duplicate_fill_lines = merge_new_invoices(
-                        fill_rate_invoice_df, parsed_fill_invoices
+                        local_fill_rate_invoices, parsed_fill_invoices
                     )
                     st.session_state.active_bundle["fill_rate_invoices"] = combined_fill_invoices
                     st.session_state.storage_command = {"action": "save", "revision": uuid.uuid4().hex, "payload": pack_bundle(st.session_state.active_bundle)}
@@ -3688,7 +3889,9 @@ with tab7:
     elif fill_rate_invoice_df.empty and not active.get("fill_rate_use_commercial_invoices", True):
         st.info("Cargue y guarde las facturas de Fill Rate para conciliar las órdenes de compra.")
     else:
-        invoices_for_fill_rate = fill_rate_invoice_df if not fill_rate_invoice_df.empty else invoice_df
+        invoices_for_fill_rate = fill_rate_invoice_df
+        if local_fill_rate_invoices.empty and active.get("fill_rate_use_commercial_invoices", True):
+            invoices_for_fill_rate = central_operational_invoices(active["invoices"], commercial_company)
         order_summary, fill_detail = reconcile_fill_rate(included_orders, invoices_for_fill_rate, pd.Timestamp.today())
 
         # Visible diagnostics: distinguish "data loaded" from "data matched".
