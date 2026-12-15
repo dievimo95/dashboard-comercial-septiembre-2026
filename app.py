@@ -1431,6 +1431,8 @@ def rosado_invoice_preview(raw, mapping, saved, account="El Rosado"):
 
 def rosado_view():
     st.title("ZICO · Corporación El Rosado")
+    with st.expander("Resumen mensual del cliente"):
+        client_monthly_summary("El Rosado")
     st.caption("Control comercial T1 2027 · USD sin IVA · Ecuador continental")
     data = st.session_state.setdefault("rosado_data", {})
     command = st.session_state.get("rosado_command", {"action": "load", "revision": "initial", "payload": ""})
@@ -1781,6 +1783,8 @@ def kam_promotions(account):
 def kam_view(account):
     prefix = {"TÍA": "kam_tia", "Favorita": "kam_favorita", "Santa María": "kam_santa_maria"}[account]
     st.title({"TÍA": "KAM DIGITAL – TÍA", "Favorita": "ZICO · Corporación Favorita", "Santa María": "KAM Digital · Santa María"}[account])
+    with st.expander("Resumen mensual del cliente"):
+        client_monthly_summary(account)
     today = pd.Timestamp.now(tz="America/Guayaquil").tz_localize(None).normalize()
     st.caption("USD sin IVA · Revisión de los lunes a las 09:00, hora de Ecuador")
     data = st.session_state.setdefault(prefix, {})
@@ -2360,6 +2364,76 @@ def central_operational_invoices(existing, company, period=None):
     return pd.concat([existing.loc[~existing["invoice"].map(invoice_key).isin(shared_keys)], shared], ignore_index=True)
 
 
+def save_central_invoice_store(documents, closures):
+    revision = uuid.uuid4().hex
+    content = {"documents": documents, "closures": closures}
+    payload = base64.b64encode(zlib.compress(json.dumps(content, ensure_ascii=False).encode())).decode()
+    st.session_state.central_invoice_documents = documents
+    st.session_state.central_client_closures = closures
+    st.session_state.central_pdf_saved_revision = revision
+    st.session_state.central_pdf_command = {"action": "save", "revision": revision, "payload": payload}
+    st.rerun()
+
+
+def client_monthly_summary(account=None):
+    scope = account or "general"
+    documents = st.session_state.get("central_invoice_documents", [])
+    closures = st.session_state.get("central_client_closures", {})
+    draft = []
+    for doc in documents:
+        client = doc["account"] or doc["customer"]
+        if account and client != account:
+            continue
+        for line in doc["lines"]:
+            draft.append({
+                "Cliente": client, "Identificador cliente": doc["account"] or doc["buyer_tax"] or client,
+                "Mes": line["date"][:7], "Fecha": line["date"], "Documento": doc["invoice"],
+                "Tipo": doc["kind"], "OC": doc["purchase_order"], "SKU": line["code"],
+                "Unidades": line["quantity"], "Neto USD": line["net_sales"], "Archivo": doc["archivo"],
+            })
+    frozen = [row for entries in closures.values() for row in entries if not account or row["Cliente"] == account]
+    latest_names = {row["Identificador cliente"]: row["Cliente"] for row in frozen + draft}
+    st.caption("Fuente: facturas PDF confirmadas en Carga general · ZICO. Los cierres quedan guardados en este navegador.")
+    if not latest_names:
+        st.info("Carga y confirma las facturas en «Carga general de facturas PDF» para ver el primer resumen del cliente.")
+        return
+    client_id = st.selectbox("Cliente", sorted(latest_names, key=lambda key: latest_names[key]), format_func=latest_names.get, key=f"client_month_name_{scope}") if not account else next(iter(latest_names))
+    months = sorted({row["Mes"] for row in frozen + draft if row["Identificador cliente"] == client_id}, reverse=True)
+    month = st.selectbox("Mes", months, key=f"client_month_period_{scope}")
+    snapshot_key = f"{client_id}:{month}"
+    closed = snapshot_key in closures
+    rows = closures[snapshot_key] if closed else [
+        row for row in draft if row["Identificador cliente"] == client_id and row["Mes"] == month
+    ]
+    detail = pd.DataFrame(rows)
+    if detail.empty:
+        return
+    st.caption(f"{'Cierre guardado' if closed else 'Borrador mensual'} · Última factura o nota de crédito del corte: {detail.Fecha.max()}")
+    billed = detail.loc[detail.Tipo.eq("Factura")]
+    credits = detail.loc[detail.Tipo.eq("Nota de crédito")]
+    a, b, c = st.columns(3)
+    a.metric("Facturas sin IVA", f"${billed['Neto USD'].sum():,.2f}")
+    b.metric("Notas de crédito", f"${abs(credits['Neto USD'].sum()):,.2f}")
+    c.metric("Venta neta sin IVA", f"${detail['Neto USD'].sum():,.2f}")
+    product_summary = detail.groupby("SKU", as_index=False).agg(
+        Unidades=("Unidades", "sum"), Neto_sin_IVA=("Neto USD", "sum"),
+    ).sort_values("Neto_sin_IVA", ascending=False)
+    st.subheader("Venta por producto")
+    st.dataframe(product_summary, hide_index=True)
+    st.subheader("Facturas, notas de crédito y OC")
+    st.dataframe(detail.groupby(["Fecha", "Tipo", "Documento", "OC", "Archivo"], as_index=False).agg(
+        Unidades=("Unidades", "sum"), Neto_sin_IVA=("Neto USD", "sum"),
+    ), hide_index=True)
+    st.download_button("Descargar detalle mensual CSV", detail.to_csv(index=False).encode("utf-8-sig"),
+                       file_name=f"resumen-cliente-{month}.csv", key=f"client_month_download_{scope}")
+    current_month = pd.Timestamp.now(tz="America/Guayaquil").strftime("%Y-%m")
+    if not closed and month < current_month:
+        st.caption("Confirma el cierre cuando hayas cargado todas las facturas y notas de crédito de este cliente para el mes.")
+        complete = st.checkbox("Confirmo que el mes está completo", key=f"client_month_complete_{scope}_{client_id}_{month}")
+        if st.button("Guardar cierre mensual", disabled=not complete, key=f"client_month_save_{scope}"):
+            save_central_invoice_store(documents, {**closures, snapshot_key: rows})
+
+
 def central_invoice_upload():
     st.title("Carga general de facturas PDF · ZICO")
     st.caption("Carga un PDF acumulado o varios PDF. El reparto alimenta Control Comercial, Fill Rate y los tableros KAM de ZICO.")
@@ -2389,16 +2463,10 @@ def central_invoice_upload():
             st.dataframe(grouped, hide_index=True)
         st.dataframe(table, hide_index=True)
     if st.button("Confirmar y distribuir facturas", type="primary", disabled=not accepted):
-        updated = saved + accepted
-        revision = uuid.uuid4().hex
-        payload = base64.b64encode(zlib.compress(json.dumps(updated, ensure_ascii=False).encode())).decode()
-        st.session_state.central_invoice_documents = updated
-        st.session_state.central_pdf_saved_revision = revision
-        st.session_state.central_pdf_command = {"action": "save", "revision": revision, "payload": payload}
-        st.rerun()
+        save_central_invoice_store(saved + accepted, st.session_state.get("central_client_closures", {}))
 
 
-selected_dashboard = st.sidebar.radio("Tablero", ["Control comercial", "Carga general de facturas PDF", "ZICO · El Rosado", "ZICO · Corporación Favorita", "KAM DIGITAL – TÍA", "KAM Digital · Santa María"])
+selected_dashboard = st.sidebar.radio("Tablero", ["Control comercial", "Carga general de facturas PDF", "Resumen mensual por cliente", "ZICO · El Rosado", "ZICO · Corporación Favorita", "KAM DIGITAL – TÍA", "KAM Digital · Santa María"])
 central_command = st.session_state.get("central_pdf_command", {"action": "load", "revision": "initial", "payload": ""})
 central_result = browser_store(**central_command, storage_key="zico-facturas-pdf-compartidas-v1", key="central_pdf_store")
 if isinstance(central_result, dict):
@@ -2406,7 +2474,9 @@ if isinstance(central_result, dict):
         st.session_state.central_pdf_loaded = True
         try:
             if central_result.get("payload"):
-                st.session_state.central_invoice_documents = json.loads(zlib.decompress(base64.b64decode(central_result["payload"])))
+                stored = json.loads(zlib.decompress(base64.b64decode(central_result["payload"])))
+                st.session_state.central_invoice_documents = stored if isinstance(stored, list) else stored["documents"]
+                st.session_state.central_client_closures = {} if isinstance(stored, list) else stored.get("closures", {})
         except (ValueError, zlib.error):
             st.error("No se pudo recuperar el registro compartido del navegador.")
         st.rerun()
@@ -2414,6 +2484,10 @@ if isinstance(central_result, dict):
         st.warning("El navegador no pudo guardar o recuperar el registro compartido.")
 if selected_dashboard == "Carga general de facturas PDF":
     central_invoice_upload()
+    st.stop()
+if selected_dashboard == "Resumen mensual por cliente":
+    st.title("Resumen mensual por cliente · ZICO")
+    client_monthly_summary()
     st.stop()
 if selected_dashboard == "ZICO · El Rosado":
     rosado_view()
