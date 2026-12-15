@@ -1337,7 +1337,7 @@ def rosado_amount(value):
     return float(value)
 
 
-def rosado_invoice_preview(raw, mapping, saved):
+def rosado_invoice_preview(raw, mapping, saved, account="El Rosado"):
     seen_ids = {row["id_linea"]: row for row in saved if row["id_linea"]}
     seen_signatures = {tuple(row[field] for field in ROSADO_FIELDS if field != "id_linea") for row in saved}
     preview = []
@@ -1348,7 +1348,14 @@ def rosado_invoice_preview(raw, mapping, saved):
         customer = rosado_label(row["cliente"])
         company = rosado_label(row["empresa"])
         kind = rosado_label(row["tipo"])
-        if customer not in {"corporacion el rosado", "corporacion el rosado sa", "corporacion el rosado s a", "0990004196001"} or company not in {"zico", "sociedad civil y comercial zico", "1792651948001"}:
+        customers = {
+            "El Rosado": {"corporacion el rosado", "corporacion el rosado sa", "corporacion el rosado s a", "0990004196001"},
+            "Favorita": {"corporacion favorita", "corporacion favorita ca", "corporacion favorita c a"},
+            "TÍA": {"tia", "tiendas industriales asociadas tia sa", "tiendas industriales asociadas tia s a",
+                    "tiendas industrial asociadas tia s a", "tiendas industriales asociadas sa", "0990017514001"},
+            "Santa María": {"mega santamaria s a", "mega santamaria sa", "mega santa maria s a", "mega santa maria sa"},
+        }
+        if customer not in customers[account] or company not in {"zico", "sociedad civil y comercial zico", "1792651948001"}:
             status, reason = "Excluida", "Cliente o emisor fuera del alcance"
         elif rosado_label(row["estado"]) not in {"publicado", "publicada", "posted"}:
             status, reason = "Excluida", "Documento sin estado publicado"
@@ -1361,7 +1368,7 @@ def rosado_invoice_preview(raw, mapping, saved):
                 row["tipo"] = "Nota de crédito" if kind in {"nota de credito", "nota de credito de cliente", "out refund", "credit note", "customer credit note"} else "Factura"
                 row["fecha"] = pd.Timestamp(pd.to_datetime(row["fecha"], dayfirst=not bool(re.match(r"^\d{4}-", row["fecha"])))).date().isoformat()
                 row["sku"] = rosado_id(row["sku"])
-                row["empresa"], row["cliente"], row["estado"] = "ZICO", "Corporación El Rosado", "Publicado"
+                row["empresa"], row["cliente"], row["estado"] = "ZICO", {"El Rosado": "Corporación El Rosado", "Favorita": "Corporación Favorita", "TÍA": "TÍA", "Santa María": "MEGA SANTAMARIA S A"}[account], "Publicado"
                 for field in ("cantidad", "subtotal"):
                     amount = rosado_amount(row[field])
                     if not float("-inf") < amount < float("inf"):
@@ -1621,8 +1628,599 @@ def rosado_view():
             st.dataframe(previous["acciones"], hide_index=True)
 
 
-if st.sidebar.radio("Tablero", ["Control comercial", "ZICO · El Rosado"]) == "ZICO · El Rosado":
+KAM_TARGETS = {"Favorita": [203590, 212972, 167581], "TÍA": [28000, 30000, 27000], "Santa María": [1500, 2000, 2500]}
+KAM_MONTHS = ["2027-01", "2027-02", "2027-03"]
+KAM_FIELDS = {
+    "Plan": "mes sku ean producto unidad marca categoria empaque unidades usd",
+    "Órdenes": "fecha oc id_linea sku ean unidad unidades comprometida usd",
+    "Recepciones": "fecha oc id_linea sku ean unidad unidades",
+    "Inventario": "fecha sku ean unidad formato ubicacion unidades",
+    "Sell-out": "fecha sku ean unidad formato campaña unidades",
+    "Salida CD": "fecha sku ean unidad formato unidades",
+    "Alcance": "fecha sku ean unidad formato locales_activos locales_objetivo unidades_mes_local precio confirmado en_plan",
+    "Costos": "fecha sku ean unidad costo",
+}
+KAM_REQUIRED = {
+    "Plan": "mes sku producto unidad unidades usd",
+    "Órdenes": "fecha oc sku unidades comprometida usd",
+    "Recepciones": "fecha oc sku unidades",
+    "Inventario": "fecha sku ubicacion unidades",
+    "Sell-out": "fecha sku unidades",
+    "Salida CD": "fecha sku unidades",
+    "Alcance": "fecha sku formato locales_activos locales_objetivo",
+    "Costos": "fecha sku costo",
+}
+
+
+def kam_read(file):
+    stream = io.BytesIO(file.getvalue())
+    kwargs = {"dtype": str, "keep_default_na": False}
+    if file.name.lower().endswith(".csv"):
+        return pd.read_csv(stream, sep=None, engine="python", **kwargs)
+    return pd.read_excel(stream, **kwargs)
+
+
+def kam_match(sku, ean, unit, catalog):
+    sku, ean = rosado_id(sku), str(ean).strip()
+    if sku and sku in set(catalog.sku):
+        return sku
+    candidates = catalog.loc[catalog.ean.eq(ean or sku)] if ean or sku else catalog.iloc[:0]
+    if len(candidates) > 1 and unit:
+        candidates = candidates.loc[candidates.unidad.map(rosado_label).eq(rosado_label(unit))]
+    if len(candidates) == 1:
+        return candidates.sku.iloc[0]
+    if not len(candidates) and sku.isdecimal() and len(sku) == 8:
+        return sku
+    return ""
+
+
+def kam_source_preview(raw, source):
+    raw = raw.copy()
+    raw.columns = [rosado_label(col).replace(" ", "_") for col in raw.columns]
+    required = set(KAM_REQUIRED[source].split())
+    missing = required - set(raw)
+    if missing:
+        raise ValueError("Faltan columnas: " + ", ".join(sorted(missing)))
+    rows = []
+    for original in raw.to_dict("records"):
+        row = {key: str(original.get(key, "")).strip() for key in KAM_FIELDS[source].split()}
+        reason = ""
+        try:
+            if any(not row[key] for key in required):
+                raise ValueError("Campos obligatorios vacíos")
+            if "fecha" in row:
+                row["fecha"] = pd.to_datetime(row["fecha"], errors="raise").date().isoformat()
+            if "comprometida" in row:
+                row["comprometida"] = pd.to_datetime(row["comprometida"], errors="raise").date().isoformat()
+            if "mes" in row:
+                row["mes"] = str(pd.Period(row["mes"], freq="M"))
+            for key in ("unidades", "usd", "empaque", "costo", "locales_activos", "locales_objetivo", "unidades_mes_local", "precio"):
+                if key in row and row[key]:
+                    row[key] = rosado_amount(row[key])
+                    if not 0 <= row[key] < float("inf"):
+                        raise ValueError(f"Valor inválido en {key}")
+            row["sku"] = rosado_id(row["sku"])
+        except (ValueError, TypeError) as exc:
+            reason = str(exc)
+        rows.append({**row, "motivo": reason})
+    return pd.DataFrame(rows)
+
+
+def kam_order_balance(orders, invoices, receipts):
+    if orders.empty:
+        return orders.copy()
+    result = orders.copy()
+    billed = invoices.loc[invoices.oc.ne("")].groupby(["oc", "sku"]).cantidad.sum()
+    received = receipts.groupby(["oc", "sku"]).unidades.sum() if not receipts.empty else {}
+    # Reserve each invoiced/received unit once across repeated SKU lines.
+    billed_left, received_left = dict(billed), dict(received)
+    for idx, row in result.sort_values("fecha").iterrows():
+        key = (row.oc, row.sku)
+        quantity = row.unidades
+        covered = min(quantity, max(0, billed_left.get(key, 0))) if row.sku else 0
+        delivered = min(quantity, max(0, received_left.get(key, 0))) if row.sku else 0
+        result.loc[idx, "Facturadas"] = covered
+        result.loc[idx, "Recibidas"] = delivered if key in received else float("nan")
+        result.loc[idx, "Pendientes factura"] = quantity - covered
+        result.loc[idx, "Pendiente USD"] = round(row.usd * (quantity - covered) / quantity, 2) if quantity else 0
+        billed_left[key] = billed_left.get(key, 0) - covered
+        received_left[key] = received_left.get(key, 0) - delivered
+    return result
+
+
+def kam_promotions(account):
+    if account != "Favorita":
+        return []
+    return [
+        {"Campaña": "2×1", "Producto": "Dátiles ESY", "SKU": "", "Estado": "Pendiente"},
+        {"Campaña": "2×1", "Producto": "Aceite de coco Supermaxi 274 ml", "SKU": "", "Estado": "Pendiente", "Compromiso logístico": "200 cajas reempacadas · SKU y empaque por confirmar"},
+        *[{"Campaña": "Comenzando Saludable 2027", "Producto": product, "SKU": "", "Estado": "Pendiente", "Aporte ZICO puntos": 5, "Aporte Favorita solicitado puntos": 5}
+          for product in ("Avena ESY · referencia 1", "Avena ESY · referencia 2", "Avena ESY · referencia 3", "Aceite de aguacate 95 ml")],
+    ]
+
+
+def kam_view(account):
+    prefix = {"TÍA": "kam_tia", "Favorita": "kam_favorita", "Santa María": "kam_santa_maria"}[account]
+    st.title({"TÍA": "KAM DIGITAL – TÍA", "Favorita": "ZICO · Corporación Favorita", "Santa María": "KAM Digital · Santa María"}[account])
+    today = pd.Timestamp.now(tz="America/Guayaquil").tz_localize(None).normalize()
+    st.caption("USD sin IVA · Revisión de los lunes a las 09:00, hora de Ecuador")
+    data = st.session_state.setdefault(prefix, {})
+    targets = data.get("metas", dict(zip(KAM_MONTHS, KAM_TARGETS[account])))
+    command_key = prefix + "_command"
+    result = browser_store(**st.session_state.get(command_key, {"action": "load", "revision": "initial", "payload": ""}),
+                           storage_key=prefix + "-v1", key=prefix + "_store")
+
+    def decode(payload):
+        obj = json.loads(payload)
+        if not isinstance(obj, dict) or obj.get("account") != account or obj.get("version") != 1:
+            raise ValueError("El respaldo corresponde a otro módulo o versión.")
+        return obj["data"]
+
+    def save():
+        payload = json.dumps({"version": 1, "account": account, "data": data}, ensure_ascii=False, allow_nan=False)
+        st.session_state[command_key] = {"action": "save", "revision": uuid.uuid4().hex, "payload": payload}
+        st.rerun()
+
+    if isinstance(result, dict) and result.get("action") == "loaded" and not st.session_state.get(prefix + "_loaded"):
+        st.session_state[prefix + "_loaded"] = True
+        if result.get("payload"):
+            try:
+                st.session_state[prefix] = decode(result["payload"])
+            except (ValueError, KeyError) as exc:
+                st.warning(str(exc))
+        st.rerun()
+    if isinstance(result, dict) and result.get("action") == "error":
+        st.error("El navegador no pudo guardar el corte. Descarga un respaldo antes de cerrar.")
+    st.caption("Los cortes se guardan en este navegador. Usa Respaldo para recuperarlos en otro equipo. El aislamiento por tablero organiza los datos; los archivos se comparten solo desde una exportación autorizada.")
+
+    def frame(source):
+        return pd.DataFrame(data.get(source, []), columns=KAM_FIELDS[source].split())
+
+    plan = frame("Plan")
+    if account == "Santa María" and "Plan" not in data:
+        plan = pd.DataFrame([
+            {"mes": month, "sku": sku, "ean": ean, "producto": name, "unidad": "Unidad", "marca": "Karay",
+             "categoria": "Semillas", "empaque": "", "unidades": units, "usd": round(units * price, 2)}
+            for sku, ean, name, price in [
+                ("13010005", "7862123512630", "Chía Karay 220 g", 2.3142),
+                ("13010002", "7862123511107", "Linaza molida Karay 454 g", 1.7290),
+            ]
+            for month, units in zip(KAM_MONTHS, [371, 495, 618])
+        ])
+    catalog = plan.drop_duplicates("sku")
+    invoice_cols = list(ROSADO_FIELDS) + ["oc", "unidad", "archivo"]
+    invoices = pd.DataFrame(data.get("facturas", []), columns=invoice_cols)
+    if not invoices.empty:
+        invoices["sku_origen"] = invoices.sku
+        invoices["sku"] = [kam_match(sku, "", unit, catalog) for sku, unit in zip(invoices.sku, invoices.unidad)]
+    invoices["fecha"] = pd.to_datetime(invoices.fecha)
+    cut = invoices.fecha.max()
+    orders = frame("Órdenes")
+    receipts = frame("Recepciones")
+    for source in (orders, receipts):
+        if not source.empty:
+            source["sku"] = [kam_match(sku, ean, unit, catalog) for sku, ean, unit in zip(source.sku, source.ean, source.unidad)]
+            source["oc"] = source.oc.map(canonical_order)
+    balance = kam_order_balance(orders, invoices, receipts)
+    month = st.selectbox("Mes de análisis", KAM_MONTHS, key=prefix + "_month")
+    start = pd.Timestamp(month + "-01")
+    end = start + pd.offsets.MonthEnd()
+    effective = min(end, cut) if pd.notna(cut) and cut >= start else pd.NaT
+    monthly = invoices.loc[invoices.fecha.between(start, end)]
+    net = round(float(monthly.subtotal.sum()), 2)
+    target = targets[month]
+    expected = target * effective.day / end.day if pd.notna(effective) else None
+    elapsed = effective.day if pd.notna(effective) else 0
+    monday = (cut if pd.notna(cut) else today).normalize()
+    monday -= pd.Timedelta(days=monday.dayofweek)
+    week_mode = st.selectbox("Semana de revisión", ["Semana del corte", "Semana anterior al corte"])
+    if week_mode == "Semana anterior al corte":
+        monday -= pd.Timedelta(days=7)
+    week_end = monday + pd.Timedelta(days=6)
+    week_net = float(invoices.loc[invoices.fecha.between(monday, week_end), "subtotal"].sum())
+    quarter = float(invoices.loc[invoices.fecha.between("2027-01-01", "2027-03-31"), "subtotal"].sum())
+    pending = balance.loc[balance["Pendientes factura"].gt(0)] if not balance.empty else balance
+    in_month = pending.loc[pd.to_datetime(pending.comprometida).between(effective + pd.Timedelta(days=1), end)] if not pending.empty and pd.notna(effective) else pending.iloc[:0]
+    pending_usd = float(in_month.get("Pendiente USD", pd.Series(dtype=float)).sum())
+    run_rate = net * (end.day - elapsed) / elapsed if elapsed else None
+    projection = round(net + max(run_rate, pending_usd), 2) if run_rate is not None else None
+    ratio = net / expected if expected else None
+    semaforo = "⚪ Pendiente" if ratio is None else "🟢 Verde" if ratio >= 1 else "🟡 Amarillo" if ratio >= .9 else "🔴 Rojo"
+    summary = {"Corte factura": cut.date().isoformat() if pd.notna(cut) else None, "Semana desde": monday.date().isoformat(), "Semana hasta": week_end.date().isoformat(),
+               "Semana parcial": bool(pd.notna(cut) and monday <= cut < week_end), "Neto semanal": week_net, "Mes": month, "Neto mensual": net,
+               "Meta mensual": target, "Meta esperada al corte": expected, "Avance mes": net / target, "Brecha mes": target - net,
+               "Ritmo por semana restante": (max(0, target - net) * 7 / (end.day - elapsed)) if 0 < elapsed < end.day else None,
+               "Pedidos facturables del mes": pending_usd if not orders.empty else None, "Proyección cierre": projection,
+               "Cambio proyección vs plan": projection - target if projection is not None else None,
+               "Neto T1": quarter, "Meta T1": sum(targets.values()), "Avance T1": quarter / sum(targets.values()),
+               "Brecha T1": sum(targets.values()) - quarter, "Semáforo": semaforo}
+    if account != "Favorita":
+        summary["Neto día del corte"] = float(invoices.loc[invoices.fecha.eq(cut), "subtotal"].sum())
+        summary["Neto año del mes elegido"] = float(invoices.loc[invoices.fecha.dt.year.eq(start.year), "subtotal"].sum())
+        units = float(monthly.cantidad.sum())
+        summary["Unidades netas mes"] = units
+        summary["Precio promedio ponderado"] = net / units if units else None
+    date_ceiling = effective if pd.notna(effective) else start
+    for label, offset in [("Crecimiento vs periodo anterior", pd.DateOffset(months=1)), ("Crecimiento interanual", pd.DateOffset(years=1))]:
+        prior = invoices.loc[invoices.fecha.between(start - offset, date_ceiling - offset)]
+        previous = float(prior.subtotal.sum())
+        summary[label] = net / previous - 1 if previous and elapsed else None
+
+    scoped_plan = plan.loc[plan.mes.eq(month)]
+    sales = monthly.loc[monthly.sku.ne("")].groupby("sku").agg(real=("subtotal", "sum"), facturadas=("cantidad", "sum"), ultima=("fecha", "max"))
+    all_skus = sorted(set(catalog.sku) | set(invoices.loc[invoices.sku.ne(""), "sku"]))
+    portfolio = pd.DataFrame({"sku": pd.Series(all_skus, dtype=object)}).merge(catalog[["sku","ean","producto","unidad","marca","categoria","empaque"]], on="sku", how="left")
+    portfolio = portfolio.merge(scoped_plan[["sku","usd","unidades"]], on="sku", how="left").merge(sales.reset_index(), on="sku", how="left")
+    portfolio["producto"] = portfolio.producto.fillna(portfolio.sku)
+    for col in ("real", "facturadas"):
+        portfolio[col] = pd.to_numeric(portfolio[col], errors="coerce").fillna(0)
+    planned_usd = pd.to_numeric(portfolio.usd, errors="coerce")
+    planned_units = pd.to_numeric(portfolio.unidades, errors="coerce")
+    portfolio["Brecha USD"] = planned_usd - portfolio.real
+    portfolio["Brecha unidades"] = planned_units - portfolio.facturadas
+    portfolio["Cumplimiento"] = portfolio.real / planned_usd.where(planned_usd.ne(0))
+    portfolio["Precio neto efectivo"] = portfolio.real / portfolio.facturadas.where(portfolio.facturadas.ne(0))
+    portfolio["Proyección USD"] = portfolio.real * end.day / elapsed if elapsed else float("nan")
+    portfolio["Desviación mes cerrado"] = (portfolio.real - planned_usd) / planned_usd.where(planned_usd.ne(0)) if elapsed == end.day else float("nan")
+    portfolio["Desviación supera ±12%"] = portfolio["Desviación mes cerrado"].abs().gt(.12) if elapsed == end.day else None
+    planned_price = planned_usd / planned_units.where(planned_units.ne(0))
+    portfolio["Efecto volumen USD"] = (portfolio.facturadas - planned_units) * planned_price
+    portfolio["Efecto precio USD"] = portfolio.real - portfolio.facturadas * planned_price
+    if not balance.empty:
+        portfolio["Unidades pedidas"] = portfolio.sku.map(balance.groupby("sku").unidades.sum())
+        portfolio["Último pedido"] = portfolio.sku.map(balance.groupby("sku").fecha.max())
+        portfolio["Días desde último pedido"] = (today - pd.to_datetime(portfolio["Último pedido"])).dt.days
+        observed = balance.loc[balance.Recibidas.notna()]
+        delivered = observed.groupby("sku")[["Recibidas", "unidades"]].sum()
+        portfolio["Fill rate entrega"] = portfolio.sku.map(delivered.Recibidas / delivered.unidades.where(delivered.unidades.ne(0)))
+    costs = frame("Costos")
+    if not costs.empty and elapsed:
+        cost_by_sku = costs.loc[costs.fecha.le(effective.date().isoformat())].sort_values("fecha").drop_duplicates("sku", keep="last").set_index("sku").costo
+        portfolio["Costo unitario"] = portfolio.sku.map(cost_by_sku)
+        portfolio["Margen bruto USD"] = portfolio.real - portfolio.facturadas * portfolio["Costo unitario"]
+        portfolio["Margen bruto %"] = portfolio["Margen bruto USD"] / portfolio.real.where(portfolio.real.ne(0))
+    stock = frame("Inventario")
+    if not stock.empty:
+        latest_stock = stock.sort_values("fecha").drop_duplicates(["sku", "ubicacion", "formato"], keep="last")
+        zico = latest_stock.loc[latest_stock.ubicacion.map(rosado_label).isin({"zico", "stock zico"})]
+        stock_by_sku = zico.groupby("sku").unidades.sum()
+        portfolio["Stock ZICO"] = portfolio.sku.map(stock_by_sku)
+        portfolio["Bloqueo comprobado"] = portfolio["Stock ZICO"].map(lambda value: "Stock ZICO cero" if value == 0 else "Stock ZICO sin dato" if pd.isna(value) else "")
+        summary["SKU con stock ZICO cero"] = int(portfolio["Stock ZICO"].eq(0).sum()) if not zico.empty else None
+    else:
+        summary["SKU con stock ZICO cero"] = None
+    coverage_source = frame("Alcance")
+    if not coverage_source.empty:
+        recent_coverage = coverage_source.sort_values("fecha").drop_duplicates(["sku", "formato"], keep="last")
+        portfolio["Locales activos informados"] = portfolio.sku.map(recent_coverage.groupby("sku").locales_activos.sum())
+    portfolio["Acción"] = portfolio["Brecha USD"].map(lambda gap: "Revisar reposición y precio" if pd.notna(gap) and gap > 0 else "Mantener seguimiento")
+    search = st.text_input("Buscar producto, SKU, EAN o marca", key=prefix + "_search").strip()
+    shown = portfolio
+    if search:
+        mask = portfolio[["sku","ean","producto","marca","categoria"]].fillna("").astype(str).apply(lambda column: column.str.contains(search, case=False, regex=False)).any(axis=1)
+        shown = portfolio.loc[mask]
+
+    review, inputs, products, inventory, trade, management, exports = st.tabs([
+        "Reporte KAM – TÍA" if account == "TÍA" else "Revisión del lunes", "Fuentes", "Portafolio e histórico",
+        "Inventario y alcance", "Promociones", "Compromisos", "Respaldo y exportación",
+    ])
+    with inputs:
+        st.subheader("Fuentes y cortes")
+        st.dataframe(data.get("sources", []), hide_index=True)
+        if account == "Santa María":
+            with st.expander("Editar metas y forecast de Santa María"):
+                edited_goals = {period: st.number_input(period, min_value=0.01, value=float(targets[period])) for period in KAM_MONTHS}
+                editable_plan = plan.assign(precio_neto=pd.to_numeric(plan.usd) / pd.to_numeric(plan.unidades).replace(0, float("nan")))
+                if "Plan" not in data:
+                    editable_plan["precio_neto"] = editable_plan.sku.map({"13010005": 2.3142, "13010002": 1.7290})
+                draft = st.data_editor(editable_plan, hide_index=True, disabled=["usd"], column_config={"sku": st.column_config.TextColumn(), "ean": st.column_config.TextColumn()})
+                if st.button("Guardar metas y forecast"):
+                    draft["usd"] = (draft.unidades * draft.precio_neto).round(2)
+                    data["metas"] = edited_goals
+                    data["Plan"] = json.loads(draft.drop(columns="precio_neto").to_json(orient="records"))
+                    save()
+        source = st.selectbox("Tipo de archivo", ["Facturas", *KAM_FIELDS])
+        if source != "Facturas":
+            st.caption("Columnas admitidas: " + ", ".join(KAM_FIELDS[source].split()))
+            st.download_button("Descargar plantilla CSV", ",".join(KAM_FIELDS[source].split()) + "\n", file_name=f"{source}.csv")
+        file = st.file_uploader("Archivo Excel o CSV", type=["xlsx", "csv"], key=f"{prefix}_{source}")
+        if file:
+            try:
+                raw = kam_read(file)
+                if source == "Facturas":
+                    aliases = {**ROSADO_FIELDS, "oc": ("oc","orden de compra","purchase order"), "unidad": ("unidad","presentacion","unidad de venta")}
+                    options = [""] + list(raw)
+                    field_columns = st.columns(3)
+                    mapping = {}
+                    for idx, (field, equivalents) in enumerate(aliases.items()):
+                        match = next((col for col in raw if rosado_label(col) in equivalents), "")
+                        mapping[field] = field_columns[idx % 3].selectbox(field, options, index=options.index(match), key=f"{prefix}_col_{field}")
+                    mandatory = set(ROSADO_FIELDS) - {"id_linea"}
+                    if not all(mapping[key] for key in mandatory):
+                        st.info("Selecciona las columnas de Odoo. ID de línea, OC y unidad de venta son opcionales.")
+                    elif not raw.empty:
+                        preview = rosado_invoice_preview(raw, mapping, data.get("facturas", []), account)
+                        is_valid = preview.resultado.eq("Válida")
+                        unmatched = is_valid & pd.Series([not kam_match(sku, "", unit, catalog) for sku, unit in zip(preview.sku, preview.unidad)], index=preview.index)
+                        preview.loc[unmatched, "resultado"] = "Sin cruce"
+                        st.write(preview.resultado.value_counts().to_dict())
+                        st.dataframe(preview, hide_index=True)
+                        ids_batch = list(file_signature(file)[1:])
+                        repeated = any(row.get("id_archivo") == ids_batch and row["fuente"] == source for row in data.get("sources", []))
+                        if st.button("Confirmar facturación", disabled=repeated or not is_valid.any()):
+                            accepted = preview.loc[is_valid, invoice_cols[:-1]].assign(archivo=file.name)
+                            accepted["oc"] = accepted.oc.map(canonical_order)
+                            data.setdefault("facturas", []).extend(accepted.to_dict("records"))
+                            data.setdefault("sources", []).append({"fuente": source, "archivo": file.name, "corte": accepted.fecha.max(), "id_archivo": ids_batch})
+                            save()
+                else:
+                    preview = kam_source_preview(raw, source)
+                    if not preview.empty:
+                        valid = preview.loc[preview.motivo.eq("")].drop(columns="motivo")
+                        previous = frame(source)
+                        combined = pd.concat([previous, valid], ignore_index=True).drop_duplicates()
+                        keys = {"Plan": ["mes","sku"], "Órdenes": ["oc","id_linea"], "Recepciones": ["oc","id_linea"]}.get(source)
+                        conflicts = bool(keys and combined.loc[combined[keys[-1]].ne("")].duplicated(keys).any())
+                        st.write({"Nuevos": max(0, len(combined)-len(previous)), "Duplicados": len(valid)+len(previous)-len(combined), "Rechazados": len(preview)-len(valid)})
+                        st.dataframe(preview, hide_index=True)
+                        blocked = valid.empty or len(valid) != len(preview) or conflicts
+                        if source == "Plan":
+                            candidate = valid if account == "Favorita" else pd.concat([plan.loc[~plan.mes.isin(valid.mes)], valid]).drop_duplicates()
+                            totals = candidate.groupby("mes").usd.sum().round(2)
+                            st.dataframe(pd.DataFrame({"Meta cadena": targets, "Total productos": totals}).assign(Diferencia=lambda t: t["Total productos"] - t["Meta cadena"]), hide_index=False)
+                            blocked |= bool(candidate.duplicated(["mes","sku"]).any())
+                            if account == "Favorita":
+                                blocked |= bool(any(candidate.loc[candidate.mes.eq(m), "sku"].nunique() != 112 or totals.get(m) != target_value for m, target_value in targets.items()))
+                                st.caption("El plan aprobado requiere 112 SKU por mes y totales conciliados al centavo.")
+                            authorized = st.checkbox("Autorizo guardar esta versión del presupuesto original")
+                            blocked |= not authorized
+                            combined = candidate
+                        if conflicts:
+                            st.warning("Hay líneas con la misma clave y valores distintos. Corrige el archivo antes de guardar.")
+                        if st.button("Confirmar fuente", disabled=blocked or (source != "Plan" and len(combined) == len(previous))):
+                            if source == "Plan" and not previous.empty:
+                                data.setdefault("versiones del plan", []).append({"fecha": today.date().isoformat(), "filas": data[source]})
+                            data[source] = combined.to_dict("records")
+                            data.setdefault("sources", []).append({"fuente": source, "archivo": file.name, "corte": valid["fecha" if "fecha" in valid else "mes"].max()})
+                            save()
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                st.error(f"Revisa el archivo. {exc}")
+
+    with review:
+        st.subheader("Pedidos abiertos y venta en riesgo")
+        if pending.empty:
+            st.info("Sin pedidos abiertos identificados en las fuentes cargadas.")
+        else:
+            st.dataframe(pending, hide_index=True)
+        if not balance.empty:
+            observed = balance.loc[balance.Recibidas.notna()]
+            if observed.empty:
+                st.metric("Avance de facturación de pedidos", f"{balance.Facturadas.sum() / balance.unidades.sum():.1%}" if balance.unidades.sum() else "—")
+            else:
+                st.metric("Fill rate de entrega · líneas con recepción", f"{observed.Recibidas.sum() / observed.unidades.sum():.1%}" if observed.unidades.sum() else "—")
+                st.caption(f"{len(observed)} de {len(balance)} líneas tienen recepción identificada.")
+        st.subheader("Cómo vamos")
+        cards = st.columns(4)
+        for card, label, value in zip(cards, ["Neto semanal", "Neto mensual", "Avance al corte", "Proyección cierre"], [week_net if pd.notna(cut) else None, net if elapsed else None, ratio, projection]):
+            card.metric(label, f"{value:.1%}" if label == "Avance al corte" and value is not None else f"${value:,.2f}" if value is not None else "Pendiente")
+        st.write(semaforo)
+        st.caption("Meta al corte prorrateada por días calendario. Proyección = facturación más el mayor entre ritmo restante y OC confirmadas pendientes con fecha del mes. Las OC no se vuelven a sumar al ritmo.")
+        if summary["Semana parcial"]:
+            st.info("La semana del corte es parcial. Las comparaciones usan fechas equivalentes.")
+        st.dataframe(pd.DataFrame([summary]), hide_index=True)
+        if pd.notna(cut):
+            trend = invoices.loc[invoices.fecha.between(monday - pd.Timedelta(days=21), week_end)].copy()
+            if not trend.empty:
+                trend["Semana"] = trend.fecha - pd.to_timedelta(trend.fecha.dt.dayofweek, unit="D")
+                st.bar_chart(trend.groupby("Semana").subtotal.sum())
+        comparison = pd.DataFrame({"USD": [target, net if elapsed else None, projection]}, index=["Presupuesto", "Facturación", "Proyección"])
+        st.bar_chart(comparison)
+        st.subheader("Qué nos falta")
+        gaps = portfolio.sort_values("Brecha USD", ascending=False).loc[lambda t: t["Brecha USD"].gt(0)].head(10)
+        st.dataframe(gaps, hide_index=True)
+        if plan.empty:
+            st.warning("Falta el presupuesto aprobado por SKU. Las metas de cadena ya están configuradas.")
+        elif scoped_plan.empty or round(float(scoped_plan.usd.sum()), 2) != target:
+            st.warning("El presupuesto por producto del mes requiere conciliación con la meta de cadena.")
+        if elapsed and ratio is not None and ratio < .9:
+            st.warning("Facturación por debajo del 90 % del presupuesto esperado al corte.")
+        if pd.notna(cut) and (today - cut.normalize()).days > 7:
+            st.warning("El último corte de facturación tiene más de siete días.")
+        credits = monthly.loc[monthly.tipo.eq("Nota de crédito")]
+        if not credits.empty:
+            st.caption(f"Notas de crédito en el mes: {credits.documento.nunique()} · ${credits.subtotal.sum():,.2f} netos.")
+        no_cross = invoices.loc[invoices.sku.eq("")]
+        if not no_cross.empty:
+            st.warning(f"{len(no_cross)} líneas sin cruce · ${no_cross.subtotal.sum():,.2f} netos. Están incluidas en la venta de cadena.")
+            st.dataframe(no_cross, hide_index=True)
+        priority = gaps.sku.tolist()
+        first = priority[0] if priority else "SKU de mayor brecha, por identificar"
+        second = priority[1] if len(priority) > 1 else "OC abierta de mayor saldo"
+        third = priority[2] if len(priority) > 2 else "Referencias pendientes de conciliar"
+        actions = [
+            {"Prioridad": 1, "SKU u OC": first, "Acción": "Confirmar reposición y fecha de factura", "Responsable": "Diego Vinueza", "Indicador": "Unidades confirmadas"},
+            {"Prioridad": 2, "SKU u OC": second, "Acción": "Resolver bloqueo de despacho o recepción", "Responsable": "Logística", "Indicador": "Unidades recibidas y OC conciliada"},
+            {"Prioridad": 3, "SKU u OC": third, "Acción": "Validar precio neto, presentación y cobertura", "Responsable": "Diego y Trade", "Indicador": "SKU con datos validados"},
+        ]
+        for action in actions:
+            action["Fecha límite"] = (today + pd.Timedelta(days=2)).date().isoformat()
+            action["Impacto unidades y USD"] = "Pendiente de confirmar volumen incremental y precio neto"
+        st.subheader("Tres acciones priorizadas")
+        st.dataframe(actions, hide_index=True)
+        decision = "Gerencia General: priorizar la confirmación de reposición de " + first + " y validar su fecha de facturación."
+        st.write(decision)
+        if st.button("Guardar revisión del lunes"):
+            data.setdefault("revisiones", []).append({"fecha": today.date().isoformat(), "resumen": summary, "acciones": actions, "decisión": decision})
+            save()
+
+    with products:
+        st.dataframe(shown, hide_index=True)
+        st.download_button("Exportar portafolio CSV", shown.to_csv(index=False).encode("utf-8-sig"), f"{prefix}-portafolio.csv")
+        st.subheader("Top 10 ventas por SKU")
+        top = shown.sort_values("real", ascending=False).head(10)
+        if not top.empty:
+            st.bar_chart(top.set_index("sku").real)
+        st.subheader("Histórico")
+        st.dataframe(invoices, hide_index=True)
+        from_date = st.date_input("Desde", start.date())
+        to_date = st.date_input("Hasta", end.date())
+        product = st.selectbox("SKU histórico", ["Todos", *all_skus])
+        frequency = st.selectbox("Agrupación", ["D", "W-SUN", "M", "Q", "Y"], format_func=lambda f: dict(zip(["D","W-SUN","M","Q","Y"], ["Diaria","Semanal","Mensual","Trimestral","Anual"]))[f])
+        history = invoices.loc[invoices.fecha.between(pd.Timestamp(from_date), pd.Timestamp(to_date))]
+        if product != "Todos":
+            history = history.loc[history.sku.eq(product)]
+        if not history.empty:
+            history = history.groupby(history.fecha.dt.to_period(frequency).astype(str)).agg(Unidades=("cantidad","sum"), Neto=("subtotal","sum"))
+            history["Precio ponderado"] = history.Neto / history.Unidades.where(history.Unidades.ne(0))
+            st.line_chart(history.Neto)
+            st.dataframe(history)
+        st.subheader("Proyecciones y supuestos")
+        st.caption("Presupuesto aprobado y proyecciones se registran por separado.")
+        base = st.number_input("Venta base estimada USD", min_value=0., value=float(max(0, projection or 0)))
+        additional = st.number_input("Venta incremental USD fuera del plan", min_value=0.)
+        assumption = st.text_input("Supuestos y evidencia")
+        if st.button("Registrar proyección", disabled=not assumption):
+            data.setdefault("proyecciones", []).append({"fecha": today.date().isoformat(), "mes": month, "base": base, "incremental": additional, "total": base+additional, "vs_plan": base+additional-target, "supuesto": assumption})
+            save()
+        st.dataframe(data.get("proyecciones", []), hide_index=True)
+        if account != "Santa María":
+            st.caption(f"Meta incremental anual: ${140000 if account == 'Favorita' else 70000:,.0f}. Comparación pendiente de conciliar la base anual.")
+
+    with inventory:
+        fmt = st.selectbox("Formato de tienda", ["Todos", "Supermaxi", "Megamaxi", "Gran Akí", "Super Akí", "Despensas Akí"])
+        retail = frame("Sell-out")
+        for key in ("Inventario", "Sell-out", "Salida CD", "Alcance", "Costos"):
+            records = frame(key)
+            if fmt != "Todos" and "formato" in records:
+                records = records.loc[records.formato.map(rosado_label).eq(rosado_label(fmt))]
+            st.subheader(key)
+            if records.empty:
+                st.info("Pendiente de fuente.")
+                continue
+            if key in {"Inventario","Sell-out","Salida CD"}:
+                records["Cajas"] = records.unidades / records.sku.map(pd.to_numeric(catalog.set_index("sku").empaque, errors="coerce")).replace(0, float("nan"))
+            if key in {"Sell-out", "Salida CD"}:
+                dates = pd.to_datetime(records.fecha)
+                records["Semana"] = dates.dt.to_period("W-SUN").astype(str)
+                records["Mes"] = dates.dt.to_period("M").astype(str)
+                for grain in ("Semana", "Mes"):
+                    grouped = records.groupby(grain)[["unidades", "Cajas"]].sum(min_count=1)
+                    st.dataframe(grouped)
+            if key == "Alcance":
+                units = pd.to_numeric(records.unidades_mes_local, errors="coerce")
+                price = pd.to_numeric(records.precio, errors="coerce")
+                extra = (records.locales_objetivo - records.locales_activos).clip(lower=0)
+                records["Locales pendientes"] = extra
+                records["Cobertura"] = records.locales_activos / records.locales_objetivo.where(records.locales_objetivo.ne(0))
+                records["Potencial mensual USD"] = extra * units * price
+                records["Potencial anual USD"] = records["Potencial mensual USD"] * 12
+            st.dataframe(records, hide_index=True)
+        st.caption("Inventario con valor cero y ausencia de registros se muestran por separado. Las cajas requieren factor de empaque.")
+        if account == "TÍA":
+            extra = st.number_input("Locales adicionales", min_value=0)
+            velocity = st.number_input("Unidades mensuales por local", min_value=0.)
+            price = st.number_input("Precio neto por unidad", min_value=0.)
+            st.metric("Simulación mensual", f"${extra * velocity * price:,.2f}")
+
+    with trade:
+        promo_columns = ["Campaña","SKU","EAN","Producto","Desde","Hasta","Formato","PVP","Descuento al público","Aporte ZICO puntos","Aporte Favorita solicitado puntos","Estado","Compromiso logístico"]
+        promotions = pd.DataFrame(data.get("promociones", kam_promotions(account)), columns=promo_columns)
+        promotions[["SKU", "EAN"]] = promotions[["SKU", "EAN"]].fillna("").astype(str)
+        edited = st.data_editor(promotions, key=prefix + "_promo_editor", hide_index=True, num_rows="dynamic", column_config={"SKU": st.column_config.TextColumn(), "EAN": st.column_config.TextColumn()})
+        if st.button("Guardar promociones"):
+            data["promociones"] = json.loads(edited.to_json(orient="records"))
+            save()
+        for promo in promotions.to_dict("records"):
+            sku = str(promo["SKU"] or "")
+            since, until = pd.to_datetime([promo["Desde"],promo["Hasta"]], errors="coerce")
+            if sku and pd.notna(since) and pd.notna(until) and since <= until:
+                span = until - since + pd.Timedelta(days=1)
+                lines = invoices.loc[invoices.sku.eq(sku)]
+                st.write(promo["Campaña"], sku)
+                st.dataframe(pd.DataFrame([{"Periodo": name, "Unidades sell-in": subset.cantidad.sum(), "Neto": subset.subtotal.sum()} for name, a, b in [("Antes",since-span,since-pd.Timedelta(days=1)),("Durante",since,until),("Después",until+pd.Timedelta(days=1),until+span)] for subset in [lines.loc[lines.fecha.between(a,b)]]]), hide_index=True)
+        st.caption("Venta incremental y contribución permanecen pendientes hasta documentar base comparable, aportes y costos.")
+        if account == "Favorita":
+            st.subheader("Decisión Omegasol")
+            ref = st.selectbox("Presentación", ["450 g · 7862123516102 · 12 unidades/caja", "840 ml · 7862123516133 · 6 unidades/caja"])
+            base_units = st.number_input("Unidades de venta base comparables", min_value=0.)
+            unit_price = st.number_input("Precio neto habitual USD", min_value=0.)
+            cost = st.number_input("Costo unitario USD", min_value=0.)
+            contribution = st.number_input("Aporte ZICO por unidad USD", min_value=0.)
+            promo_margin = unit_price - cost - contribution
+            extra = base_units * contribution / promo_margin if base_units > 0 and cost > 0 and contribution > 0 and promo_margin > 0 else None
+            st.dataframe([{"Alternativa": "Reponer", "Evidencia": "Confirmar stock en tienda, cobertura y sell-out"}, {"Alternativa": "Piloto", "Evidencia": "Definir tiendas comparables y medir rotación"}, {"Alternativa": "Promoción", "Evidencia": f"Requiere {extra:,.0f} unidades adicionales para cubrir el aporte sobre la base" if extra else "Completar base, costo y aporte con margen promocional positivo"}], hide_index=True)
+
+    with management:
+        week = monday.date().isoformat()
+        st.caption(f"Compromisos de la semana del {week}. Los pendientes anteriores se conservan en el historial.")
+        columns = ["SKU u OC","Problema","Acción","Responsable","Creación","Fecha límite","Indicador","Impacto esperado","Estado","Evidencia","Comentarios"]
+        commits = data.setdefault("compromisos", {})
+        defaults = [{**{key: "" for key in columns}, **{key: item[key] for key in ("SKU u OC","Acción","Responsable","Fecha límite","Indicador")}, "Creación": today.date().isoformat(), "Estado": "Pendiente", "Impacto esperado": item["Impacto unidades y USD"]} for item in actions]
+        commitments = st.data_editor(pd.DataFrame(commits.get(week, defaults), columns=columns), key=f"{prefix}_commitments_{week}", hide_index=True, num_rows="fixed")
+        if st.button("Guardar los tres compromisos", disabled=len(commitments) != 3):
+            commits[week] = json.loads(commitments.to_json(orient="records"))
+            save()
+        for past_week, entries in sorted(commits.items(), reverse=True):
+            if past_week != week:
+                st.write(past_week)
+                st.dataframe(entries, hide_index=True)
+        st.dataframe(data.get("revisiones", []), hide_index=True)
+        if account == "Santa María":
+            st.subheader("CRM comercial")
+            crm_cols = ["Contacto","Tipo","Asunto","Responsable","Próximo seguimiento","Estado","Documento","Comentarios"]
+            crm = st.data_editor(pd.DataFrame(data.get("CRM", [{"Contacto":"Sergio","Tipo":"Contacto","Estado":"Pendiente de validar datos"}]), columns=crm_cols), num_rows="dynamic", hide_index=True)
+            if st.button("Guardar CRM"):
+                data["CRM"] = json.loads(crm.to_json(orient="records"))
+                save()
+            st.subheader("Matriz de oportunidades")
+            opportunities_cols = ["ID","Oportunidad","Producto","Venta potencial mensual","Venta potencial anual","Rentabilidad esperada","Responsable","Estado","Fecha límite","Próxima acción"]
+            opportunities = st.data_editor(pd.DataFrame(data.get("Oportunidades", []), columns=opportunities_cols), num_rows="dynamic", hide_index=True,
+                column_config={"Estado": st.column_config.SelectboxColumn(options=["Identificada","Presentada","En negociación","Aprobada","Facturada","Descartada"])})
+            if st.button("Guardar oportunidades"):
+                ids_opp = opportunities.ID.fillna("").astype(str).str.strip()
+                if ids_opp.eq("").any() or ids_opp.duplicated().any():
+                    st.error("Cada oportunidad debe tener un ID único.")
+                else:
+                    data["Oportunidades"] = json.loads(opportunities.to_json(orient="records"))
+                    save()
+
+    with exports:
+        st.subheader("Exportar información para KAM Digital")
+        portfolio_rows = json.loads(portfolio.to_json(orient="records", date_format="iso"))
+        export_tables = {"Resumen": [summary], "Portafolio": portfolio_rows, "Acciones": actions, "Pedidos conciliados": json.loads(balance.to_json(orient="records")), **{key: data.get(key, []) for key in ["facturas", "Plan", "Órdenes", "Recepciones", "Inventario", "Sell-out", "Salida CD", "Alcance", "Costos", "promociones", "proyecciones", "sources", "revisiones"]}, "Compromisos": [{"semana": key, **row} for key, rows in data.get("compromisos", {}).items() for row in rows]}
+        export_tables["Plan"] = json.loads(plan.to_json(orient="records"))
+        export_tables.update({key: data[key] for key in ("CRM", "Oportunidades") if key in data})
+        payload = json.dumps({"version": 1, "account": account, "data": data, "corte consolidado": export_tables}, ensure_ascii=False)
+        st.download_button("Exportar información para KAM Digital · JSON", payload, f"{prefix}.json", mime="application/json")
+        buffer = io.BytesIO()
+        with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+            for sheet, rows in export_tables.items():
+                excel = pd.DataFrame(rows)
+                excel = excel.apply(lambda column: column.map(lambda value: "'" + value if isinstance(value, str) and value.startswith(("=", "+", "-", "@")) else value))
+                excel.to_excel(writer, sheet_name=sheet[:31], index=False)
+        st.download_button("Exportar información para KAM Digital · Excel", buffer.getvalue(), f"{prefix}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        st.caption("Para consultar desde ChatGPT, descarga el JSON o Excel de esta cuenta y adjúntalo en tu chat autorizado.")
+        backup = st.file_uploader("Recuperar un respaldo JSON de esta cuenta", type="json", key=prefix + "_backup")
+        if backup:
+            try:
+                restored = decode(backup.getvalue())
+                if not isinstance(restored, dict):
+                    raise ValueError("El respaldo no contiene un corte válido.")
+                st.caption(f"El respaldo contiene {len(restored.get('facturas', []))} líneas de factura. Al confirmar, reemplazará el corte de esta cuenta en este navegador.")
+                if st.checkbox("Confirmo reemplazar este corte con el respaldo") and st.button("Recuperar respaldo"):
+                    data.clear()
+                    data.update(restored)
+                    save()
+            except (ValueError, TypeError, KeyError) as exc:
+                st.error(str(exc))
+
+
+selected_dashboard = st.sidebar.radio("Tablero", ["Control comercial", "ZICO · El Rosado", "ZICO · Corporación Favorita", "KAM DIGITAL – TÍA", "KAM Digital · Santa María"])
+if selected_dashboard == "ZICO · El Rosado":
     rosado_view()
+    st.stop()
+if selected_dashboard in {"ZICO · Corporación Favorita", "KAM DIGITAL – TÍA", "KAM Digital · Santa María"}:
+    kam_view({"ZICO · Corporación Favorita": "Favorita", "KAM DIGITAL – TÍA": "TÍA", "KAM Digital · Santa María": "Santa María"}[selected_dashboard])
     st.stop()
 
 
