@@ -218,12 +218,14 @@ def read_coral_order_image(file, forecast_df, stock_df):
 def read_forecast(file):
     raw = pd.read_excel(file, sheet_name=0, header=None)
     simple_header = next(
-        (index for index, row in raw.head(10).iterrows()
-         if [rosado_label(value) for value in row.iloc[:3]] == ["cod", "producto", "numeros"]),
+        ((index, column) for index, row in raw.head(10).iterrows()
+         for column in range(len(row) - 2)
+         if [rosado_label(value) for value in row.iloc[column:column + 3]] == ["cod", "producto", "numeros"]),
         None,
     )
     if simple_header is not None:
-        df = raw.iloc[simple_header + 1:, :3].copy()
+        header_row, first_column = simple_header
+        df = raw.iloc[header_row + 1:, first_column:first_column + 3].copy()
         df.columns = ["code", "product", "forecast"]
         df["handling_unit"] = pd.NA
     else:
