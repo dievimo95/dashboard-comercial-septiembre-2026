@@ -216,9 +216,21 @@ def read_coral_order_image(file, forecast_df, stock_df):
 
 
 def read_forecast(file):
-    df = pd.read_excel(file, sheet_name=0, header=3)
-    df = df.iloc[:, :4]
-    df.columns = ["code", "product", "handling_unit", "forecast"]
+    raw = pd.read_excel(file, sheet_name=0, header=None)
+    simple_header = next(
+        (index for index, row in raw.head(10).iterrows()
+         if [rosado_label(value) for value in row.iloc[:3]] == ["cod", "producto", "numeros"]),
+        None,
+    )
+    if simple_header is not None:
+        df = raw.iloc[simple_header + 1:, :3].copy()
+        df.columns = ["code", "product", "forecast"]
+        df["handling_unit"] = pd.NA
+    else:
+        if raw.shape[1] < 4 or len(raw) < 4:
+            raise ValueError("No encontré el formato de forecast. Usa COD, Producto y NUMEROS o el formato original de cuatro columnas.")
+        df = raw.iloc[4:, :4].copy()
+        df.columns = ["code", "product", "handling_unit", "forecast"]
     df["code"] = df["code"].map(norm_code)
     df = df[df["code"].notna()].copy()
     df["forecast"] = pd.to_numeric(df["forecast"], errors="coerce").fillna(0)
@@ -2796,16 +2808,36 @@ with st.sidebar:
         except (ValueError, IndexError) as exc:
             daily_error = str(exc)
             st.warning(daily_error)
+    forecast_preview = None
+    forecast_choices = {}
+    forecast_file_id = file_signature(forecast_file)
+    if forecast_file and daily_candidate is None and not daily_error:
+        try:
+            forecast_preview = read_forecast(forecast_file)
+            repeated_skus = forecast_preview.loc[forecast_preview.code.duplicated(keep=False)]
+            for sku, rows in repeated_skus.groupby("code"):
+                units = sorted(set(rows.forecast))
+                options = ["Pendiente", *[f"Usar {value:,.0f} unidades" for value in units], f"Sumar las filas: {sum(rows.forecast):,.0f} unidades"]
+                choice = st.selectbox(f"Forecast duplicado · SKU {sku}", options, key=f"forecast_duplicate_{generation}_{forecast_file_id[2]}_{sku}")
+                if choice != "Pendiente":
+                    index = options.index(choice)
+                    forecast_choices[sku] = units[index - 1] if index <= len(units) else sum(rows.forecast)
+            if not repeated_skus.empty:
+                st.caption("Elige la cantidad aprobada. Suma las filas únicamente si son volúmenes adicionales.")
+        except (ValueError, TypeError, OSError) as exc:
+            daily_error = str(exc)
+            st.warning(daily_error)
     stock_file = st.file_uploader("Stock (.xlsx)", type="xlsx", key=f"stock_{generation}")
     pdf_files = st.file_uploader(
         "Facturas nuevas (.pdf)", type="pdf", accept_multiple_files=True, key=f"pdf_{generation}"
     )
     st.caption("Puede seleccionar varios PDF a la vez. Las facturas cuyo número ya esté guardado se ignorarán.")
     signature = (
-        file_signature(forecast_file),
+        forecast_file_id,
         file_signature(stock_file),
         tuple(file_signature(file) for file in pdf_files or []),
-        first_year, daily_month, tuple(sku_overrides.items()),
+        first_year, daily_month, tuple(sku_overrides.items()), tuple(forecast_choices.items()),
+        st.session_state.get("central_pdf_saved_revision", ""),
     )
     if st.session_state.get("validated_signature") != signature:
         st.session_state.pop("validated_bundle", None)
@@ -2819,7 +2851,12 @@ with st.sidebar:
             if daily_candidate is not None:
                 candidate_forecast = daily_candidate
             else:
-                candidate_forecast = read_forecast(forecast_file) if forecast_file else active["forecast"].copy()
+                candidate_forecast = forecast_preview.copy() if forecast_preview is not None else active["forecast"].copy()
+                for sku, units in forecast_choices.items():
+                    match = candidate_forecast.code.eq(sku)
+                    keep = candidate_forecast.loc[match].iloc[[0]].copy()
+                    keep["forecast"] = units
+                    candidate_forecast = pd.concat([candidate_forecast.loc[~match], keep], ignore_index=True)
             if stock_file:
                 candidate_stock, candidate_lots = read_stock(stock_file)
             else:
@@ -2831,6 +2868,8 @@ with st.sidebar:
             combined_invoices, new_invoices, repeated_invoice_ids, duplicate_upload_lines = merge_new_invoices(
                 active["invoices"], parsed_invoices
             )
+            if not pdf_files:
+                combined_invoices = central_operational_invoices(combined_invoices, commercial_company)
             cutoff_candidate = pd.to_datetime(combined_invoices["date"]).max() if not combined_invoices.empty else pd.NaT
             errors, warnings = validate_bundle(candidate_forecast, candidate_stock, combined_invoices, new_invoices)
 
