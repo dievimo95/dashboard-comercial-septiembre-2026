@@ -2480,7 +2480,7 @@ def central_invoice_upload():
         save_central_invoice_store(saved + accepted, st.session_state.get("central_client_closures", {}))
 
 
-selected_dashboard = st.sidebar.radio("Tablero", ["Control comercial", "Carga general de facturas PDF", "Resumen mensual por cliente", "ZICO · El Rosado", "ZICO · Corporación Favorita", "KAM DIGITAL – TÍA", "KAM Digital · Santa María"])
+selected_dashboard = st.sidebar.radio("Tablero", ["Control comercial", "Simulador de promociones", "Carga general de facturas PDF", "Resumen mensual por cliente", "ZICO · El Rosado", "ZICO · Corporación Favorita", "KAM DIGITAL – TÍA", "KAM Digital · Santa María"])
 central_command = st.session_state.get("central_pdf_command", {"action": "load", "revision": "initial", "payload": ""})
 central_result = browser_store(**central_command, storage_key="zico-facturas-pdf-compartidas-v1", key="central_pdf_store")
 if isinstance(central_result, dict):
@@ -2629,6 +2629,11 @@ if isinstance(profit_storage_result, dict):
         st.session_state.profit_notice = "Rentabilidad guardada en este navegador." if profit_storage_result["action"] == "saved" else "Rentabilidad eliminada."
     elif profit_storage_result.get("action") == "error":
         st.session_state.profit_notice = f"No se pudo guardar Rentabilidad: {profit_storage_result.get('message', 'error desconocido')}"
+
+if selected_dashboard == "Simulador de promociones":
+    from promotion_simulator import render_promotion_simulator
+    render_promotion_simulator(st.session_state.profit_store, commercial_company, profitability_lines)
+    st.stop()
 
 # Month-end snapshots are intentionally stored separately. Once saved, a
 # historical month does not change when a new operational cut is uploaded.
